@@ -1,0 +1,47 @@
+name: Check sources
+
+# By hand. Asks the public catalogues (CDS, ADS, Copernicus Marine) and EcoBase what
+# docs/PROPOSALS-v3.md's datasets are really called, and reports it in the run's summary and as
+# an artifact, so the answers can go into docs/DECISIONS.md before any loader is written
+# against a guess. Needs no secrets. With `probe_era5` it also makes one real request for the
+# three ERA5 inputs added for v3 (ssrd, ewss, nsss) and checks their names, units and values:
+# run that before merging the change that fetches them, because a name the CDS rejects would
+# fail the daily job's whole sums request.
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe_era5:
+        description: Also make one real ERA5 request for ssrd, ewss and nsss (can queue for hours)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      CDSAPI_URL: ${{ secrets.CDSAPI_URL }}
+      CDSAPI_KEY: ${{ secrets.CDSAPI_KEY }}
+      PROBE: ${{ inputs.probe_era5 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/pyproject.toml
+      - run: pip install -e "./pipeline[ocean]"
+      - name: Ask the catalogues
+        run: |
+          args=()
+          [ "$PROBE" = "true" ] && args+=(--probe-era5)
+          python -m pipeline.cli check-sources --out work/source-checks.md "${args[@]}"
+          cat work/source-checks.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-checks
+          path: work/

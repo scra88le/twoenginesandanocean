@@ -149,3 +149,33 @@ def test_ocean_runs_locally_or_against_a_store_and_fails_the_run_on_a_failed_fet
     assert main(["ocean", "--store", "s3://b", "--max-fetch", "3"]) == 1
     assert seen["daily"] == ("store:s3://b", 3)
     assert "::error::ocean 2026-10-01 not fetched" in capsys.readouterr().err
+
+
+def test_compress_store_runs_against_a_store(tmp_path, capsys):
+    from pipeline.cli import main
+
+    bucket = tmp_path / "bucket"
+    (bucket / "series" / "olr").mkdir(parents=True)
+    (bucket / "series" / "olr" / "0_0.bin").write_bytes(b"x")
+    assert main(["compress-store", "--store", f"file://{bucket}"]) == 0
+    assert "0 uploaded" in capsys.readouterr().out  # a folder stores chunks as they are
+
+
+def test_check_sources_writes_the_report_and_survives_dead_catalogues(
+    tmp_path, capsys, monkeypatch
+):
+    from pipeline import sources
+    from pipeline.cli import main
+
+    def dead(url):
+        raise OSError("HTTP 403")
+
+    monkeypatch.setattr(sources, "get_json", dead)
+    monkeypatch.setattr(sources, "http_probe", lambda url: (200, url))
+    monkeypatch.setattr(sources, "marine_describe", lambda: None)
+    out = tmp_path / "report.md"
+    assert main(["check-sources", "--out", str(out)]) == 0
+    report = out.read_text()
+    assert report.startswith("# Source checks") and "HTTP 403" in report
+    assert "not installed" in report and "HTTP 200" in report  # the other checks still ran
+    assert report in capsys.readouterr().out
