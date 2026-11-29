@@ -57,7 +57,7 @@ Adding these makes the title literally true: three engines and an ocean. It also
 - **Source.** CAMS global greenhouse gas forecasts on the Atmosphere Data Store (ADS), `cams-global-greenhouse-gas-forecasts`, through `cdsapi` with the ADS URL. Credentials: `ADSAPI_URL`, `ADSAPI_KEY` (new repo secrets). Accept the dataset licence once on the ADS website.
 - **Variables.** Accumulated net ecosystem exchange `aco2nee` (GRIB 228080) and its two parts, gross primary production and ecosystem respiration. ECMWF documents NEE as GPP + Reco. Confirm the short names (expected `aco2gpp`, `aco2rec`). Also confirm whether the mass is CO₂ or carbon, because the factor differs by 44/12. Record both in `docs/DECISIONS.md`.
 - **Daily means.** Take the 00 UTC forecast of each day. The day's total is the accumulation at step 24 minus step 0, divided by 86 400 s. The day is the UTC day, as for ERA5.
-- **Coverage.** The forecast exists from March 2024, so a full 90-day backfill is possible. There is no 1991–2020 record (see Modes).
+- **Coverage.** The forecast exists from March 2024, so the whole published window (up to 365 days) can be backfilled. There is no 1991–2020 record (see Modes).
 - **Model caveat.** The fluxes come from the IFS land-surface scheme (CTESSEL) with a bias correction. They are not observations, so the info panel says "modelled".
 - **Regridding.** Conservative remap from the ADS grid to the site's 0.5° grid, reusing the overlap regridder. Test that the global area-weighted mean is preserved.
 - **Schedule.** A new step in the daily job after the ERA5 build, building the same dates. A biosphere failure leaves the date published without these layers, never the reverse.
@@ -102,7 +102,7 @@ A small uPlot scatter in the readout (desktop only) plots `bio_wue` against `j_r
   - 125 Pg C yr⁻¹ → 157.6 TW, 0.309 W m⁻² over the whole Earth.
 - **Signs:** on a July date, mean `bio_gpp` over 40–60° N land is greater than over 40–60° S land. `bio_gpp` ≥ 0 nearly everywhere: report the share of negative cells, don't clip.
 - **Accumulation:** step 24 minus step 0 equals the sum of the hourly fluxes on a synthetic file.
-- **Validation (fail the biosphere layers for the date, not the date):** world GPP between 60 and 300 TW (`BIO_RANGE_TW`). Record the 90-day range actually seen.
+- **Validation (fail the biosphere layers for the date, not the date):** world GPP between 60 and 300 TW (`BIO_RANGE_TW`). Record the range actually seen over the window.
 
 ---
 
@@ -114,7 +114,7 @@ Milestone 23's ocean job has never run against Copernicus Marine. Its first live
 
 ### `ocean_npp` — Ocean biosphere power
 
-- **Source.** Copernicus Marine global biogeochemistry analysis and forecast, `GLOBAL_ANALYSISFORECAST_BGC_001_028`: daily means at 0.25° on 50 depth levels. Variable `nppv`, net primary production in mg C m⁻³ day⁻¹. Expected dataset ID `cmems_mod_glo_bgc-bio_anfc_0.25deg_P1D-m`; confirm it. The product is a rolling window of about two years, which covers the 90-day window.
+- **Source.** Copernicus Marine global biogeochemistry analysis and forecast, `GLOBAL_ANALYSISFORECAST_BGC_001_028`: daily means at 0.25° on 50 depth levels. Variable `nppv`, net primary production in mg C m⁻³ day⁻¹. Expected dataset ID `cmems_mod_glo_bgc-bio_anfc_0.25deg_P1D-m`; confirm it. The product is a rolling window of about two years, which covers the 365-day published window.
 - **Subset:** global, 0–300 m, where nearly all production lies. Record the share of the column integral below 200 m on one date, to justify the cut.
 - **Formula:** NPP_col = Σ_k `nppv`_k × Δz_k, giving mg C m⁻² day⁻¹. Then × 10⁻³ × E_C / 86 400 gives W m⁻². Layer thicknesses come from the depth-level bounds (`derived.level_thickness`, shared with `limb_transports` if it fits).
 - **Display:** 0–1 W m⁻², log scale, cmocean `algae`, exported reversed so low values are dark (as F11 did for `rain`). Land is masked.
@@ -311,11 +311,19 @@ Show "Three engines and an ocean" as the site title once milestones 28–31 are 
 | Item | Estimate | Note |
 |---|---|---|
 | Daily raster layers added | 10 (`bio_gpp`, `bio_reco`, `bio_nee`, `bio_eff`, `bio_wue`, `ocean_npp`, `mld`, `w_wind`, `ocean_export`, `sk_ratio`) | |
-| Fields | about 0.25 MB per layer per date → 90 days ≈ 225 MB | |
-| Point chunks | about 0.45 MB per layer per date → ≈ 400 MB | |
-| Series | ≈ 400 MB | |
+| Fields | about 0.25 MB per layer per date → ≈ 0.9 GB at the full 365-day window (`publish.KEEP_DAYS`) | about 225 MB at today's 90 days |
+| Point chunks | about 0.45 MB per layer per date → ≈ 1.6 GB at 365 days | |
+| Series | about 0.29 MB per tile per layer at 365 dates → ≈ 1.9 GB | |
 | Climate frames, food webs, `co2_flux`, `bio_tau` | < 100 MB | |
-| **Total added** | **about 1.1 GB** | Measure after milestone 28 and correct this table |
+| **Total added** | **about 1.1 GB now, about 4.5 GB at 365 days** | Measure after milestone 28 and correct this table |
+
+**The existing data is the bigger problem.** At 90 days the bucket held about 3 GB. Growing to 365 days roughly quadruples that, to about 12 GB, before anything in this proposal is added. That is over R2's 10 GB free tier. Decide this before milestone 28, not as part of it. Options:
+
+- Serve point and series chunks gzip-encoded (about 0.6 of their size, measured 2026-10-19).
+- Cap the window for the series and point chunks lower than for the maps.
+- Accept a few dollars a month above the free tier.
+
+Record the decision in `docs/DECISIONS.md`.
 | Writes | the series rebuild grows from 27 to 37 layers × 648 tiles ≈ 24 000 objects a day, about 720 000 a month | **Close to R2's free tier of 1 million Class A operations a month**, with fields and points on top |
 
 Mitigation, decided before milestone 29 lands:
@@ -334,7 +342,7 @@ Continue the numbering from `CLAUDE.md`. Stop and summarise after each, as befor
     - ADS fetcher with the two secrets, accumulation differencing, sign handling and regridding.
     - `E_CARBON` and the conversions in `derived`, test-first.
     - Group 6 and `bio_gpp`, `bio_reco`, `bio_nee` in the daily build.
-    - Validation range; 90-day backfill.
+    - Validation range; backfill the published window (CAMS goes back to March 2024, so the whole window is available).
     - Measure storage and writes, and fix the budget table.
 29. **Biosphere derived layers and climate frames (F16 part 2).**
     - `bio_eff` and `bio_wue`.
