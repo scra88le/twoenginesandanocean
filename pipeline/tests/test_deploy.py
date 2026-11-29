@@ -1,12 +1,13 @@
+import gzip
 import json
 from datetime import date
 
 import pytest
-from _store_helpers import RecordingStore, make_out
+from _store_helpers import FakeS3, RecordingStore, make_out
 
 from pipeline import deploy
 from pipeline.fetch import settle_state
-from pipeline.store import LocalStore
+from pipeline.store import LocalStore, S3Store
 
 D1, D2, D3 = "2026-10-01", "2026-10-02", "2026-10-03"
 
@@ -133,3 +134,40 @@ def test_settle_state_forgets_published_and_stale_requests(tmp_path):
     assert dropped == 2  # published, and older than 30 days
     assert list(json.loads((raw / "pending.json").read_text())) == ["partly.nc"]
     assert settle_state(raw, {D1, D2}, date(2026, 10, 3)) == 0
+
+
+# ---- gzip on S3: the second upload must not rewrite every chunk -------------------------
+
+
+def test_uploading_to_s3_compresses_chunks_and_a_second_upload_writes_only_the_manifest(tmp_path):
+    out = make_out(tmp_path / "out", [D1, D2])
+    client = FakeS3()
+    store = S3Store(client, "bkt")
+    deploy.upload(store, out)
+    chunk = client.objects[("bkt", "series/olr/0_0.bin")]
+    assert chunk["encoding"] == "gzip"
+    assert gzip.decompress(chunk["body"]) == (out / "series/olr/0_0.bin").read_bytes()
+    assert client.objects[("bkt", f"fields/{D1}/olr.png")]["encoding"] is None
+    client.puts.clear()
+    again = deploy.upload(store, out)
+    assert client.puts == ["manifest.json"]  # compressed chunks compare equal to what is there
+    assert again.skipped > 10
+
+
+def test_compress_store_rewrites_old_uncompressed_chunks_once(tmp_path):
+    client = FakeS3()
+    store = S3Store(client, "bkt")
+    raw = b"\x00\x01" * 4000
+    for key in ("points/2026-10-01/0_0.bin", "series/olr/0_0.bin", "fields/d/olr.png"):
+        client.put_object("bkt", key, raw, "application/octet-stream", "x")  # as published before
+    client.puts.clear()
+    result = deploy.compress_store(store)
+    assert sorted(client.puts) == ["points/2026-10-01/0_0.bin", "series/olr/0_0.bin"]
+    assert result.uploaded == 2 and result.skipped == 1
+    for key in client.puts:
+        obj = client.objects[("bkt", key)]
+        assert obj["encoding"] == "gzip" and gzip.decompress(obj["body"]) == raw
+    assert client.objects[("bkt", "fields/d/olr.png")]["body"] == raw  # a PNG is left alone
+    client.puts.clear()
+    assert deploy.compress_store(store).uploaded == 0  # idempotent
+    assert client.puts == []

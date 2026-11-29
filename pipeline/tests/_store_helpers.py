@@ -19,14 +19,25 @@ class FakeS3:
         self.puts: list[str] = []
         self.delete_calls: list[int] = []
 
-    def put_object(self, Bucket, Key, Body, ContentType, CacheControl):  # noqa: N803
-        self.objects[(Bucket, Key)] = {"body": Body, "type": ContentType, "cache": CacheControl}
+    def put_object(  # noqa: N803
+        self, Bucket, Key, Body, ContentType, CacheControl, ContentEncoding=None
+    ):
+        self.objects[(Bucket, Key)] = {
+            "body": Body,
+            "type": ContentType,
+            "cache": CacheControl,
+            "encoding": ContentEncoding,
+        }
         self.puts.append(Key)
 
     def get_object(self, Bucket, Key):  # noqa: N803
         if (Bucket, Key) not in self.objects:
             raise self.exceptions.NoSuchKey(Key)
-        return {"Body": io.BytesIO(self.objects[(Bucket, Key)]["body"])}
+        obj = self.objects[(Bucket, Key)]
+        out = {"Body": io.BytesIO(obj["body"])}
+        if obj.get("encoding"):  # boto3 leaves the key out when the object has none
+            out["ContentEncoding"] = obj["encoding"]
+        return out
 
     def get_paginator(self, name):
         assert name == "list_objects_v2"
