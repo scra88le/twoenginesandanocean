@@ -135,7 +135,13 @@ def build_manifest(
         # <ASR_TOA> (W m-2) and the radiative temperature T_r (K) of each published date: the
         # cold side of `carnot` and `g_max`. The climate frames' are in `clim.radiative`.
         "radiative": radiative or {},
-        "groups": {str(g): {"name": GROUPS[g], "blurb": GROUP_BLURBS[g]} for g in GROUPS},
+        # Only groups that have a layer: a defined group with none (Engine three before
+        # milestone 28) would show as a header over nothing.
+        "groups": {
+            str(g): {"name": GROUPS[g], "blurb": GROUP_BLURBS[g]}
+            for g in GROUPS
+            if any(s.group == g for s in LAYERS.values())
+        },
         "layers": {lid: _layer_meta(s, clim) for lid, s in LAYERS.items()},
         "points": {
             "file": "points/{date}/{tx}_{ty}.bin",

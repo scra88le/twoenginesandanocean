@@ -83,8 +83,11 @@ MAIN = Part("main", MONTHLY, CLIM_KEYS)
 # mean-flow particles. The pressure-level winds come from a different dataset.
 SURFACE = Part("surface", MONTHLY, ("str", "u10", "v10", "u100", "v100"))
 PRESSURE = Part("pressure", PRESSURE_MONTHLY, ("u250", "v250"), {"pressure_level": ["250"]})
-PARTS = (MAIN, SURFACE, PRESSURE)
-EXTRA_PARTS = (SURFACE, PRESSURE)
+# 2026-11-29 (proposal v3): downward surface solar for `sk_ratio` and the two surface stresses
+# for `w_wind`. Same dataset as SURFACE, so the CDS queue limit makes it wait its turn.
+STRESS = Part("stress", MONTHLY, ("ewss", "nsss", "ssrd"))
+PARTS = (MAIN, SURFACE, PRESSURE, STRESS)
+EXTRA_PARTS = (SURFACE, PRESSURE, STRESS)
 
 
 def year_chunks(first: int = FIRST_YEAR, last: int = LAST_YEAR, size: int = CHUNK_YEARS):

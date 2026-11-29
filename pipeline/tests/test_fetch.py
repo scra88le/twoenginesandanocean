@@ -63,7 +63,27 @@ def test_pressure_request_is_250_hpa_winds_daily_mean():
 
 
 def test_accumulated_set_matches_ingestion_rules():
-    assert {"tsr", "ttr", "ssr", "str", "slhf", "sshf", "bld", "tp"} == set(ACCUMULATED)
+    old = {"tsr", "ttr", "ssr", "str", "slhf", "sshf", "bld", "tp"}
+    assert old | {"ssrd", "ewss", "nsss"} == set(ACCUMULATED)  # the three added for proposal v3
+
+
+def test_the_v3_inputs_are_daily_sums_under_their_cds_names():
+    names = {
+        "ssrd": "surface_solar_radiation_downwards",
+        "ewss": "eastward_turbulent_surface_stress",
+        "nsss": "northward_turbulent_surface_stress",
+    }
+    summed = by_name()["single_sum"].request["variable"]
+    for key, cds_name in names.items():
+        assert VARIABLES[key].cds_name == cds_name
+        assert VARIABLES[key].statistic == "sum" and VARIABLES[key].collection == SINGLE_DAILY
+        assert cds_name in summed
+
+
+def test_a_full_month_of_sums_still_fits_the_cds_cost_limit():
+    # 11 accumulated variables x 31 days = 341 of the 400 allowed per request
+    summed = by_name()["single_sum"].request["variable"]
+    assert len(summed) == 11 and len(summed) * 31 <= 400
 
 
 def test_filenames_are_unique_and_dated():

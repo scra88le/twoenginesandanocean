@@ -53,6 +53,11 @@ VARIABLES: dict[str, Variable] = dict(
         _v("sshf", "surface_sensible_heat_flux", "sum"),
         _v("bld", "boundary_layer_dissipation", "sum"),
         _v("tp", "total_precipitation", "sum"),
+        # Added for proposal v3: ssrd for sk_ratio (F21), the two stresses for w_wind (F17).
+        # Dates fetched before this have no such fields; nothing downstream requires them yet.
+        _v("ssrd", "surface_solar_radiation_downwards", "sum"),
+        _v("ewss", "eastward_turbulent_surface_stress", "sum"),
+        _v("nsss", "northward_turbulent_surface_stress", "sum"),
         _v("u250", "u_component_of_wind", collection=PRESSURE_DAILY),
         _v("v250", "v_component_of_wind", collection=PRESSURE_DAILY),
     ]

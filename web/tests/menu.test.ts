@@ -37,6 +37,24 @@ test('plain layers come first in each group, advanced ones after, both in the pr
   expect(humans!.layers.map((l) => l.id)).toEqual(['human_q', 'human_ratio']);
 });
 
+test('groups follow the menu order of their layers, so a group numbered 6 can sit before Humans', () => {
+  const m = structuredClone(manifest) as Manifest;
+  const humans = m.layers.human_q!;
+  m.layers.bio_gpp = {
+    ...structuredClone(humans),
+    group: 6,
+    group_name: 'Engine three: life',
+    title: 'Biosphere power, GPP',
+    menu_order: (humans.menu_order ?? 0) - 0.5, // listed between Water and Humans in MENU
+  };
+  m.groups = { ...m.groups, 6: { name: 'Engine three: life', blurb: 'Life turns sunlight into chemical free energy.' } };
+  const names = menuGroups(m).map((g) => g.name);
+  expect(names).toEqual([
+    'Engine one: surface to sky', 'Engine two: tropics to poles', 'The ocean', 'Water',
+    'Engine three: life', 'Humans',
+  ]);
+});
+
 test('a manifest from before the regrouping still builds a menu, in its own order', () => {
   const old = structuredClone(manifest) as Manifest;
   delete old.groups;

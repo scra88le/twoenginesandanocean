@@ -38,6 +38,7 @@ def test_groups_follow_the_title_of_the_site():
         3: "The ocean",
         4: "Water",
         5: "Humans",
+        6: "Engine three: life",  # defined for proposal v3; no layer until milestone 28
     }
     assert set(GROUP_BLURBS) == set(GROUPS) and all(GROUP_BLURBS.values())
     assert sorted({s.group for s in LAYERS.values()}) == [1, 2, 3, 4, 5]
