@@ -92,23 +92,38 @@ class FakeRemote:
 
 
 class FakeAds:
-    def __init__(self, source=None, statuses=("accepted", "running", "successful"), **errors):
+    def __init__(
+        self,
+        source=None,
+        statuses=("accepted", "running", "successful"),
+        invalid_keys=(),
+        **errors,
+    ):
         self.source, self.statuses, self.errors = source, statuses, errors
+        self.invalid_keys = list(invalid_keys)  # keys the "server" refuses, one per validation
         self.calls = []
 
     def check_authentication(self):
         self.calls.append("auth")
         if "auth" in self.errors:
             raise self.errors["auth"]
-        return {"id": "someone"}
+        return {"id": 1234, "sub": "abc-def", "role": None, "email": "someone@example.org"}
 
     def get_accepted_licences(self):
         self.calls.append("licences")
-        return {"licences": [{"id": "cams-products", "revision": 1}]}
+        return [{"id": "cams-products", "revision": 1}]
 
     def estimate_costs(self, collection, request):
         self.calls.append("costs")
-        return {"cost": 12, "limit": 1000}
+        for key in self.invalid_keys:
+            if key in request:
+                return {
+                    "cost": 6.0,
+                    "limit": 1000,
+                    "request_is_valid": False,
+                    "invalid_reason": f"request: Invalid key name: '{key}'",
+                }
+        return {"cost": 12, "limit": 1000, "request_is_valid": True}
 
     def submit(self, collection, request):
         self.calls.append(("submit", collection, request))
@@ -210,3 +225,54 @@ def test_a_file_the_probe_cannot_read_says_what_it_was(tmp_path):
     bad.write_bytes(b"not a netcdf file")
     text = _probe(FakeAds(bad), tmp_path)
     assert "ERROR" in text or "could not read" in text
+
+
+def test_the_report_leaves_out_who_the_key_belongs_to(tmp_path):
+    text = _probe(FakeAds(_cams_file(tmp_path / "cams.nc")), tmp_path)
+    assert "someone@example.org" not in text and "@" not in text
+    assert "authenticat" in text
+
+
+def test_a_key_the_form_does_not_have_is_dropped_and_the_request_validated_again(tmp_path):
+    ads = FakeAds(_cams_file(tmp_path / "cams.nc"), invalid_keys=["time"])
+    text = _probe(ads, tmp_path)
+    (_, _, request), = [c for c in ads.calls if isinstance(c, tuple)]
+    assert "time" not in request and request["leadtime_hour"] == ["0", "24"]
+    assert "dropped `time`" in text
+    assert "`aco2gpp`" in text  # and it went on to download and describe
+
+
+def test_several_invalid_keys_are_dropped_in_turn(tmp_path):
+    ads = FakeAds(_cams_file(tmp_path / "cams.nc"), invalid_keys=["time", "leadtime_hour"])
+    text = _probe(ads, tmp_path)
+    (_, _, request), = [c for c in ads.calls if isinstance(c, tuple)]
+    assert not {"time", "leadtime_hour"} & set(request)
+    assert "dropped `time`" in text and "dropped `leadtime_hour`" in text
+
+
+def test_an_invalid_request_that_is_not_a_bad_key_is_reported_and_not_submitted(tmp_path):
+    ads = FakeAds(_cams_file(tmp_path / "cams.nc"))
+    ads.estimate_costs = lambda c, r: {
+        "request_is_valid": False,
+        "invalid_reason": "request: Invalid value for date",
+    }
+    text = _probe(ads, tmp_path)
+    assert "Invalid value for date" in text
+    assert not any(isinstance(c, tuple) for c in ads.calls)
+
+
+def test_the_form_is_described_by_widget_name_type_and_values():
+    form = [
+        {"name": "variable", "type": "StringListArrayWidget",
+         "details": {"groups": [{"values": ["a", "b", "c"]}]}},
+        {"name": "date", "type": "DateRangeWidget", "details": {"minStart": "2024-03-01"}},
+        {"name": "leadtime_hour", "type": "StringListWidget", "details": {"values": ["0", "24"]}},
+    ]  # fmt: skip
+    text = "\n".join(sources.describe_form(form))
+    assert "`variable`" in text and "StringListArrayWidget" in text and "a, b, c" in text
+    assert "`leadtime_hour`" in text and "0, 24" in text
+    assert "2024-03-01" in text
+
+
+def test_a_form_of_an_unexpected_shape_is_reported_not_raised():
+    assert "no widgets" in "\n".join(sources.describe_form({"unexpected": 1}))

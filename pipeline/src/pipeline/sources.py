@@ -450,6 +450,25 @@ def describe_cams_file(path: Path) -> list[str]:
         return lines
 
 
+def describe_form(form: Any, limit: int = 12) -> list[str]:
+    """The widgets of a catalogue form (`form.json`): each key a request may carry, its type and
+    its first few values, so a request is written against the dataset's real keys."""
+    lines = []
+    for widget in _walk_dicts(form):
+        name = widget.get("name")
+        if not isinstance(name, str) or not isinstance(widget.get("type"), str):
+            continue
+        details = widget.get("details") or {}
+        values = [
+            v for v in strings_in({k: x for k, x in details.items() if k != "text"})
+            if len(v) < 60
+        ]  # fmt: skip
+        shown = ", ".join(values[:limit]) + (" ..." if len(values) > limit else "")
+        shown = shown or json.dumps(details, default=str)[:200]
+        lines.append(f"- `{name}` ({widget['type']}): {shown}")
+    return lines or ["- no widgets found in the form"]
+
+
 def probe_cams(
     client: Any,
     work: Path,
@@ -470,33 +489,52 @@ def probe_cams(
     request = bio.build_request([day], variables)
     lines = [f"- dataset `{bio.ADS_COLLECTION}`, forecast day {day}, request {json.dumps(request)}"]
 
-    def stage(label: str, call: Callable[[], Any]) -> Any:
+    def stage(label: str, call: Callable[[], Any], show: bool = True) -> Any:
         try:
             result = call()
         except Exception as e:  # noqa: BLE001 - the server's words are the finding
             lines.append(f"- {label}: ERROR {type(e).__name__}: {e}")
             raise _Stop from e
-        lines.append(f"- {label}: {json.dumps(result, default=str)[:600]}")
+        lines.append(f"- {label}: {json.dumps(result, default=str)[:600] if show else 'ok'}")
         return result
 
     try:
         try:
-            stage("authentication", client.check_authentication)
+            stage("authentication", lambda: bool(client.check_authentication()) or True, show=False)
+            lines[-1] = "- authentication: ok"  # the response names the account: not reported
         except _Stop:
             lines.append(
                 "- Check the ADSAPI_URL and ADSAPI_KEY secrets (the key is on your ADS profile)."
             )
             return lines
-        for label, call in (
-            ("licences accepted", client.get_accepted_licences),
-            ("estimated cost", lambda: client.estimate_costs(bio.ADS_COLLECTION, request)),
-        ):
-            try:
-                stage(label, call)
-            except _Stop:
-                pass  # informative only
-        remote = stage("submitted", lambda: _submitted(client, bio.ADS_COLLECTION, request))
+        try:
+            accepted = client.get_accepted_licences()
+            ids = [f"{x.get('id')} r{x.get('revision')}" for x in accepted if isinstance(x, dict)]
+            lines.append(f"- licences accepted: {', '.join(ids) or 'none'}")
+        except Exception as e:  # noqa: BLE001 - informative only
+            lines.append(f"- licences accepted: ERROR {type(e).__name__}: {e}")
+        # Validate before queueing: a key the dataset's form does not have is dropped, and
+        # the request is validated again, so one run learns every key that is wrong.
+        for _ in range(8):
+            costs = stage(
+                "estimated cost", lambda: client.estimate_costs(bio.ADS_COLLECTION, request)
+            )
+            if costs.get("request_is_valid", True):
+                break
+            reason = str(costs.get("invalid_reason", ""))
+            bad = re.search(r"Invalid key name: '([^']+)'", reason)
+            if not bad or bad.group(1) not in request:
+                lines.append(f"- the request is not valid: {reason}; not submitted")
+                return lines
+            del request[bad.group(1)]
+            lines.append(f"- dropped `{bad.group(1)}` (not a key of this dataset's form)")
+        else:
+            lines.append("- the request is still not valid after dropping keys; not submitted")
+            return lines
+        lines.append(f"- request as validated: {json.dumps(request)}")
+        remote = stage("submitted", lambda: client.submit(bio.ADS_COLLECTION, request), show=False)
         request_id = remote.request_id
+        lines[-1] = f"- submitted: request {request_id}"
         started = now()
         while True:
             st = client.get_remote(request_id).status
@@ -526,11 +564,6 @@ def probe_cams(
 
 class _Stop(Exception):
     """A probe stage failed and said so in the report."""
-
-
-def _submitted(client: Any, collection: str, request: dict) -> Any:
-    remote = client.submit(collection, request)
-    return remote
 
 
 # ---- the report --------------------------------------------------------------------------

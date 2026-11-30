@@ -289,9 +289,19 @@ def _check_sources(args: argparse.Namespace) -> int:
         from . import bio
 
         def cams() -> list[str]:
-            return sources.probe_cams(
-                bio.client(), args.out.parent / "probe", wait_s=args.probe_cams_wait * 60
-            )
+            try:
+                form = sources.describe_form(
+                    sources.get_json(f"{sources.ADS}{bio.ADS_COLLECTION}/form.json")
+                )
+            except Exception as e:  # noqa: BLE001 - the probe is worth running without it
+                form = [f"- ERROR reading the form: {type(e).__name__}: {e}"]
+            return [
+                "- the dataset's form (the keys a request may carry):",
+                *form,
+                *sources.probe_cams(
+                    bio.client(), args.out.parent / "probe", wait_s=args.probe_cams_wait * 60
+                ),
+            ]
 
     checks = sources.default_checks(
         sources.marine_describe(), sources.http_probe, era5, sources.marine_search(), cams
