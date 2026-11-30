@@ -189,3 +189,168 @@ def test_the_report_has_a_title_and_one_section_per_check():
 @pytest.mark.parametrize("bad", [None, 3, "text"])
 def test_strings_in_ignores_non_containers(bad):
     assert list(sources.strings_in(bad)) == ([bad] if isinstance(bad, str) else [])
+
+
+# ---- what the first real run showed: a missing product hid the others, a guessed ID 404ed ----
+
+
+class ProductNotFound(Exception):
+    pass
+
+
+def _product(product_id, variables):
+    return {
+        "products": [
+            {
+                "product_id": product_id,
+                "datasets": [
+                    {
+                        "dataset_id": f"ds_{product_id}",
+                        "product_id": product_id,  # the real catalogue repeats it on datasets
+                        "variables": [{"short_name": v, "units": "u"} for v in variables],
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def test_one_missing_marine_product_does_not_hide_the_others():
+    def describe(product):
+        if product == "GONE":
+            raise ProductNotFound("GONE Please check that the product exists")
+        return _product(product, ["nppv"])
+
+    text = "\n".join(
+        sources.check_marine_each(describe, (("BGC_OK", ("nppv",)), ("GONE", ("fgco2",))))
+    )
+    assert "ds_BGC_OK" in text and "`nppv`" in text  # the good product is reported
+    assert "`GONE`: ERROR ProductNotFound" in text  # the bad one says so, on its own line
+
+
+def test_a_marine_search_lists_the_products_it_finds_and_their_variables():
+    def search(text):
+        assert text == "CARBON_SURFACE"
+        return _product("MULTIOBS_GLO_BIO_CARBON_SURFACE_REP_015_008", ["fgco2", "spco2"])
+
+    text = "\n".join(sources.check_marine_search(search, ("CARBON_SURFACE",)))
+    assert 'search "CARBON_SURFACE"' in text
+    assert "MULTIOBS_GLO_BIO_CARBON_SURFACE_REP_015_008" in text
+    assert "`fgco2`" in text and "`spco2`" in text
+    assert text.count('search "CARBON_SURFACE"') == 1  # one line for the product, not per dataset
+
+
+def test_a_marine_search_without_the_toolbox_or_with_no_hit_says_so():
+    assert "not installed" in "\n".join(sources.check_marine_search(None, ("X",)))
+    empty = "\n".join(sources.check_marine_search(lambda t: {"products": []}, ("NOPE",)))
+    assert "no product" in empty
+
+
+def test_the_biomass_check_searches_the_catalogue_instead_of_guessing_an_id():
+    asked = []
+
+    def fetch(url):
+        asked.append(url)
+        return {
+            "collections": [
+                {"id": "satellite-forest-biomass", "title": "Forest above-ground BIOMASS maps"},
+                {"id": "satellite-sea-ice", "title": "Sea ice thickness"},
+            ]
+        }
+
+    text = "\n".join(sources.check_biomass(fetch))
+    assert asked == [sources.CDS_SEARCH + "biomass"]
+    assert "`satellite-forest-biomass`: Forest above-ground BIOMASS maps" in text
+    assert "satellite-sea-ice" not in text
+
+
+def test_the_biomass_check_says_so_when_nothing_matches():
+    text = "\n".join(sources.check_biomass(lambda url: {"collections": []}))
+    assert "no dataset" in text
+
+
+def test_the_cams_check_quotes_description_sentences_about_units_and_mass():
+    base = sources.ADS + "cams-global-greenhouse-gas-forecasts"
+    desc = (
+        "<p>Forecasts of greenhouse gases. The land fluxes are given as kg of carbon dioxide "
+        "per square metre. Nothing about the weather here.</p>"
+    )
+    fetch = _fetch({base: {"title": "t", "description": desc}, base + "/form.json": []})
+    text = "\n".join(sources.check_cams(fetch))
+    assert "kg of carbon dioxide per square metre" in text
+    assert "Nothing about the weather" not in text
+    assert "<p>" not in text
+
+
+# ---- what the second real run showed: duplicate lines, a wrong product ID, an unreadable search --
+
+
+def test_a_variable_listed_by_several_services_is_reported_once():
+    var = {
+        "short_name": "nppv",
+        "units": "mg m-3 day-1",
+        "coordinates": [
+            {"coordinate_id": "time", "minimum_value": 1.7e12, "maximum_value": 1.8e12}
+        ],
+    }
+    described = {
+        "products": [
+            {
+                "product_id": "P",
+                "datasets": [
+                    {
+                        "dataset_id": "ds",
+                        "versions": [
+                            {"parts": [{"services": [{"variables": [var]}, {"variables": [var]}]}]}
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    lines = sources.check_marine(lambda p: described, ("P",), ("nppv",))
+    assert sum("`nppv`" in line for line in lines) == 1
+
+
+def test_a_time_range_the_catalogue_does_not_give_is_left_out_not_printed_as_none():
+    var = {
+        "short_name": "mlotst",
+        "units": "m",
+        "coordinates": [{"coordinate_id": "time", "minimum_value": None, "maximum_value": None}],
+    }
+    described = {
+        "products": [{"product_id": "P", "datasets": [{"dataset_id": "ds", "variables": [var]}]}]
+    }
+    text = "\n".join(sources.check_marine(lambda p: described, ("P",), ("mlotst",)))
+    assert "`mlotst` (m)" in text and "None" not in text
+
+
+def test_the_marine_products_are_the_ones_the_catalogue_really_has():
+    ids = dict(sources.MARINE)
+    assert "MULTIOBS_GLO_BGC_CARBON_SURFACE_MYNRT_015_008" in ids  # found by search, 2026-11-30
+    assert not any("GLO_BIO_CARBON" in product for product in ids)  # the proposal's ID: not found
+    assert ids["MULTIOBS_GLO_BGC_CARBON_SURFACE_MYNRT_015_008"] == ("fgco2",)
+
+
+def test_the_biomass_check_says_how_many_datasets_the_search_returned_when_none_match():
+    def fetch(url):
+        return {"collections": [{"id": "a", "title": "Sea ice"}, {"id": "b", "title": "Snow"}]}
+
+    text = "\n".join(sources.check_biomass(fetch))
+    assert "no dataset" in text and "returned 2" in text and "Sea ice" in text
+
+
+def test_the_biomass_check_tells_an_empty_search_from_one_it_could_not_read():
+    assert "returned 0" in "\n".join(sources.check_biomass(lambda url: {"collections": []}))
+    unreadable = "\n".join(sources.check_biomass(lambda url: "<html>not json shaped</html>"))
+    assert "returned 0" in unreadable and "check the search URL" in unreadable
+
+
+def test_ceda_probe_reports_each_url_without_raising():
+    def probe(url):
+        if "catalogue" in url:
+            raise OSError("refused")
+        return 200, url
+
+    text = "\n".join(sources.check_ceda(probe))
+    assert "HTTP 200" in text and "unreachable (refused)" in text
