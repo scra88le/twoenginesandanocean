@@ -6,7 +6,11 @@ name: Check sources
 # against a guess. Needs no secrets. With `probe_era5` it also makes one real request for the
 # three ERA5 inputs v3 will need (ssrd, ewss, nsss) and checks their names, units and values:
 # run that before milestone 31 starts fetching them daily, because a name the CDS rejects would
-# fail the daily job's whole sums request.
+# fail the daily job's whole sums request. With `probe_cams` it makes one real request for one
+# CAMS forecast day (needs the ADSAPI_URL and ADSAPI_KEY secrets and the dataset's licence,
+# accepted once on the ADS website) and reports the file's dimensions, variable names, units,
+# the sign of each flux and what its global mean comes to in TW if the mass is carbon and if it
+# is CO2: what milestone 28's loader is written against.
 
 on:
   workflow_dispatch:
@@ -15,6 +19,13 @@ on:
         description: Also make one real ERA5 request for ssrd, ewss and nsss (can queue for hours)
         type: boolean
         default: false
+      probe_cams:
+        description: Also make one real CAMS request for one forecast day (needs the ADS secrets)
+        type: boolean
+        default: false
+      probe_cams_wait:
+        description: Minutes to wait for the CAMS request before leaving it queued
+        default: "60"
 
 permissions:
   contents: read
@@ -26,7 +37,11 @@ jobs:
     env:
       CDSAPI_URL: ${{ secrets.CDSAPI_URL }}
       CDSAPI_KEY: ${{ secrets.CDSAPI_KEY }}
+      ADSAPI_URL: ${{ secrets.ADSAPI_URL }}
+      ADSAPI_KEY: ${{ secrets.ADSAPI_KEY }}
       PROBE: ${{ inputs.probe_era5 }}
+      PROBE_CAMS: ${{ inputs.probe_cams }}
+      PROBE_CAMS_WAIT: ${{ inputs.probe_cams_wait || '60' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,6 +54,7 @@ jobs:
         run: |
           args=()
           [ "$PROBE" = "true" ] && args+=(--probe-era5)
+          [ "$PROBE_CAMS" = "true" ] && args+=(--probe-cams --probe-cams-wait "$PROBE_CAMS_WAIT")
           python -m pipeline.cli check-sources --out work/source-checks.md "${args[@]}"
           cat work/source-checks.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

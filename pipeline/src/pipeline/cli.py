@@ -93,6 +93,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also make one real ERA5 request for the new inputs (needs the CDS key)",
     )
+    checks.add_argument(
+        "--probe-cams",
+        action="store_true",
+        help="also make one real CAMS request for one forecast day (needs ADSAPI_URL, ADSAPI_KEY)",
+    )
+    checks.add_argument(
+        "--probe-cams-wait",
+        type=float,
+        default=60.0,
+        help="minutes to wait for the CAMS request before leaving it queued (default 60)",
+    )
 
     clim = sub.add_parser("climatology", help="fetch and publish the 1991-2020 climatology")
     clim.add_argument("--out", type=Path, required=True)
@@ -273,8 +284,17 @@ def _check_sources(args: argparse.Namespace) -> int:
         def era5() -> list[str]:
             return sources.probe_era5(client(), args.out.parent / "probe")
 
+    cams = None
+    if args.probe_cams:
+        from . import bio
+
+        def cams() -> list[str]:
+            return sources.probe_cams(
+                bio.client(), args.out.parent / "probe", wait_s=args.probe_cams_wait * 60
+            )
+
     checks = sources.default_checks(
-        sources.marine_describe(), sources.http_probe, era5, sources.marine_search()
+        sources.marine_describe(), sources.http_probe, era5, sources.marine_search(), cams
     )
     report = sources.run_checks(sources.get_json, checks)
     args.out.parent.mkdir(parents=True, exist_ok=True)
