@@ -19,6 +19,13 @@ def days(first, n):
     return [first + timedelta(days=k) for k in range(n)]
 
 
+# The keys of the dataset's form, as the live probe printed it (run 46473592385, 2026-11-30). The
+# first production run sent `time`, which is not among them, and was refused: a fake that took
+# any request let that through.
+FORM_KEYS = {"variable", "pressure_level", "model_level", "date", "leadtime_hour", "area",
+             "data_format"}  # fmt: skip
+
+
 class Job:
     def __init__(self, request_id, request, polls_until_done, outcome):
         self.request_id, self.request = request_id, request
@@ -49,6 +56,9 @@ class FakeQueue:
         assert collection == "cams-global-greenhouse-gas-forecasts"
         if self.submit_error:
             raise self.submit_error
+        unknown = set(request) - FORM_KEYS
+        if unknown:
+            raise ValueError(f"400: invalid request: Invalid key name: {sorted(unknown)}")
         job = Job(f"job-{len(self.jobs) + 1}", request, self.polls, self.outcome)
         self.jobs[job.request_id] = job
         self.submitted.append(request)
