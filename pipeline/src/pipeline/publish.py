@@ -66,10 +66,10 @@ def _range(lo: float, hi: float, step: float, log: bool = False) -> dict:
 
 
 def _climate_label(s: LayerSpec, clim: dict | None) -> str | None:
-    """What a human layer's Climate frames show ("2024 energy use"): present-day typical
+    """What a human layer's (group 5) Climate frames show ("2024 energy use"): present-day typical
     months, not a 1991-2020 mean. None for the natural layers."""
     human = (clim or {}).get("human")
-    return human.get("label") if human and s.kind is not None else None
+    return human.get("label") if human and s.group == 5 else None
 
 
 def _layer_meta(s: LayerSpec, clim: dict | None = None) -> dict:

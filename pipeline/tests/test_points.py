@@ -44,7 +44,7 @@ def test_point_fields_extend_the_legacy_layout_with_the_late_layers():
     from pipeline.points import LEGACY_POINT_FIELDS
 
     assert LEGACY_POINT_FIELDS == LEGACY
-    assert POINT_FIELDS == (*LEGACY, "human_work", "human_heat")
+    assert POINT_FIELDS == (*LEGACY, "human_work", "human_heat", "bio_gpp", "bio_reco", "bio_nee")
     assert set(POINT_FIELDS) == {*LAYERS, "t_skin", "j_opt"}
 
 
@@ -205,3 +205,12 @@ def test_tile_fields_takes_the_layouts_as_an_argument_for_a_generation_not_built
     assert tile_fields(middle, layouts) == ("a", "b", "c")
     with pytest.raises(ValueError, match="no known layout"):
         tile_fields(bytes(7 * TILE * TILE * 2), layouts)
+
+
+def test_every_published_point_layout_is_a_prefix_of_the_next():
+    from pipeline.points import POINT_LAYOUTS
+
+    assert [len(x) for x in POINT_LAYOUTS] == [27, 29, 32]  # milestones 1-24, 25, 28
+    for older, newer in zip(POINT_LAYOUTS, POINT_LAYOUTS[1:], strict=False):
+        assert newer[: len(older)] == older
+    assert POINT_LAYOUTS[-1] == POINT_FIELDS

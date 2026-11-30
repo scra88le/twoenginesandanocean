@@ -24,7 +24,7 @@ def test_summary_is_one_short_line(lid):
     assert "\n" not in s and len(s) <= 100
 
 
-@pytest.mark.parametrize("lid", [i for i in LAYERS if not i.startswith("human_")])
+@pytest.mark.parametrize("lid", [i for i in LAYERS if not i.startswith(("human_", "bio_"))])
 def test_natural_layers_name_era5_as_their_source(lid):
     assert "ERA5" in INFO[lid].source
 
@@ -70,3 +70,21 @@ def test_every_layer_says_how_its_anomaly_is_made_or_why_there_is_none():
 def test_net_sfc_says_the_surface_budget_does_not_close():
     caveats = INFO["net_sfc"].caveats
     assert "do not close" in caveats and "top-of-atmosphere" in caveats
+
+
+@pytest.mark.parametrize("lid", ["bio_gpp", "bio_reco", "bio_nee"])
+def test_biosphere_layers_say_modelled_name_cams_and_the_missing_climatology(lid):
+    info = INFO[lid]
+    assert "CAMS" in info.source and "not observed" in info.source
+    assert "Climate mode" in info.anomaly and "2024" in info.anomaly
+    assert info.mask and "ocean" in info.mask.lower()
+
+
+def test_the_energy_per_carbon_is_quoted_from_derived():
+    assert f"{derived.E_CARBON_KJ_PER_MOL:.0f} kJ per mol C" in INFO["bio_gpp"].formula
+    assert f"{derived.E_CARBON / 1000:.2f} kJ per g C" in INFO["bio_reco"].formula
+    assert "12.011 / 44.009" in INFO["bio_gpp"].formula
+
+
+def test_the_net_exchange_says_it_is_not_cams_own_nee():
+    assert "aco2nee" in INFO["bio_nee"].caveats and "bias correction" in INFO["bio_nee"].caveats

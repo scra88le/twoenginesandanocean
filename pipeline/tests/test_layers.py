@@ -9,6 +9,7 @@ SPEC_IDS = [
     "lh", "sh", "evap_frac", "wind10", "wind100", "jet250", "ke_col", "diss_bl", "tcwv",
     "precip", "p_lift", "div_e", "flux_e", "human_q", "human_ratio", "net_sfc",
     "human_work", "human_heat",  # milestone 25, appended
+    "bio_gpp", "bio_reco", "bio_nee",  # milestone 28, appended
 ]  # fmt: skip
 
 
@@ -17,7 +18,7 @@ def test_ids_match_the_spec_exactly_and_in_order():
 
 
 def test_natural_layers_have_anomalies_and_human_layers_do_not():
-    assert NATURAL == tuple(i for i in SPEC_IDS if not i.startswith("human_"))
+    assert NATURAL == tuple(i for i in SPEC_IDS if not i.startswith(("human_", "bio_")))
     assert NATURAL[-1] == "net_sfc"  # appended last, so earlier point-chunk fields keep their place
     for lid, spec in LAYERS.items():
         assert spec.anomaly == (lid in NATURAL)
@@ -38,10 +39,10 @@ def test_groups_follow_the_title_of_the_site():
         3: "The ocean",
         4: "Water",
         5: "Humans",
-        6: "Engine three: life",  # defined for proposal v3; no layer until milestone 28
+        6: "Engine three: life",  # proposal v3; its first layers came with milestone 28
     }
     assert set(GROUP_BLURBS) == set(GROUPS) and all(GROUP_BLURBS.values())
-    assert sorted({s.group for s in LAYERS.values()}) == [1, 2, 3, 4, 5]
+    assert sorted({s.group for s in LAYERS.values()}) == [1, 2, 3, 4, 5, 6]
     assert LAYERS["net_sfc"].group == 3
 
 
@@ -58,12 +59,16 @@ def test_menu_lists_every_layer_once_in_the_proposed_order():
     assert by_group[3] == ["net_sfc"]
     assert by_group[4] == ["precip", "tcwv", "p_lift"]
     assert by_group[5] == ["human_q", "human_work", "human_heat", "human_ratio"]
+    assert by_group[6] == ["bio_gpp", "bio_nee", "bio_reco"]  # the plain ones, then the advanced
+    # life sits between Water and Humans: the cascade runs water, life, humanity
+    assert MENU.index("p_lift") < MENU.index("bio_gpp") < MENU.index("human_q")
     assert [LAYERS[i].menu_order for i in MENU] == list(range(len(MENU)))
 
 
 def test_advanced_layers_are_the_technical_ones_and_come_after_the_plain_ones():
     assert set(ADVANCED) == {
         "j_conv", "lh", "sh", "asr_toa", "olr", "t_emit", "diss_bl", "wind10", "wind100", "p_lift",
+        "bio_reco",
     }  # fmt: skip
     assert {i for i, s in LAYERS.items() if s.advanced} == set(ADVANCED)
     for g in GROUPS:
@@ -182,10 +187,47 @@ def test_modes_agree_with_the_anomaly_and_default_is_supported():
 
 
 def test_human_layers_have_a_kind():
-    from pipeline.layers import HUMAN
+    from pipeline.layers import BIO, HUMAN
 
     assert HUMAN == ("human_q", "human_ratio", "human_work", "human_heat")
     assert {lid: LAYERS[lid].kind for lid in HUMAN} == {
         "human_q": "flow", "human_work": "flow", "human_heat": "flow", "human_ratio": "ratio",
     }  # fmt: skip
-    assert all(s.kind is None for lid, s in LAYERS.items() if lid not in HUMAN)
+    # only the human and biosphere layers carry a kind: the natural layers are all W m-2 or plain
+    assert all(s.kind is None for lid, s in LAYERS.items() if lid not in (*HUMAN, *BIO))
+
+
+BIO = ("bio_gpp", "bio_reco", "bio_nee")
+
+
+def test_the_biosphere_layers_are_group_6_flows_for_today_only():
+    from pipeline.layers import BIO as layers_bio
+
+    assert layers_bio == BIO
+    for lid in BIO:
+        s = LAYERS[lid]
+        assert s.group == 6 and s.kind == "flow" and s.units == "W m-2"
+        assert s.anomaly is False and s.anomaly_encode is None  # no 1991-2020 record (F16)
+        assert s.modes == ("today",) and s.default_mode == "today"  # Climate frames: milestone 29
+        assert s.uv_encode is None and not s.log
+    assert LAYERS["bio_reco"].advanced
+    assert not LAYERS["bio_gpp"].advanced and not LAYERS["bio_nee"].advanced
+
+
+def test_the_biosphere_scales_follow_the_proposal():
+    gpp, reco, nee = (LAYERS[i] for i in BIO)
+    assert (gpp.colour, gpp.display, gpp.encode) == ("viridis", (0, 8), (0, 15))
+    assert (reco.colour, reco.display, reco.encode) == ("magma", (0, 8), (0, 15))
+    # the land's counterpart of net_sfc: same colour scale, centred on zero
+    assert (nee.colour, nee.centre, nee.display, nee.encode) == ("balance", 0, (-3, 3), (-10, 10))
+    for s in (gpp, reco, nee):  # at most 1/1000 of the display span, and fits in 65 533 steps
+        assert 0 < s.resolution <= (s.display[1] - s.display[0]) / 1000
+        assert (s.encode[1] - s.encode[0]) / s.resolution <= 65_533
+
+
+def test_a_human_climate_label_is_not_put_on_a_biosphere_layer():
+    from pipeline.publish import _climate_label
+
+    clim = {"human": {"label": "2024 energy use"}}
+    assert _climate_label(LAYERS["human_q"], clim) == "2024 energy use"
+    assert all(_climate_label(LAYERS[i], clim) is None for i in BIO)
