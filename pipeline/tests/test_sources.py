@@ -280,3 +280,77 @@ def test_the_cams_check_quotes_description_sentences_about_units_and_mass():
     assert "kg of carbon dioxide per square metre" in text
     assert "Nothing about the weather" not in text
     assert "<p>" not in text
+
+
+# ---- what the second real run showed: duplicate lines, a wrong product ID, an unreadable search --
+
+
+def test_a_variable_listed_by_several_services_is_reported_once():
+    var = {
+        "short_name": "nppv",
+        "units": "mg m-3 day-1",
+        "coordinates": [
+            {"coordinate_id": "time", "minimum_value": 1.7e12, "maximum_value": 1.8e12}
+        ],
+    }
+    described = {
+        "products": [
+            {
+                "product_id": "P",
+                "datasets": [
+                    {
+                        "dataset_id": "ds",
+                        "versions": [
+                            {"parts": [{"services": [{"variables": [var]}, {"variables": [var]}]}]}
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    lines = sources.check_marine(lambda p: described, ("P",), ("nppv",))
+    assert sum("`nppv`" in line for line in lines) == 1
+
+
+def test_a_time_range_the_catalogue_does_not_give_is_left_out_not_printed_as_none():
+    var = {
+        "short_name": "mlotst",
+        "units": "m",
+        "coordinates": [{"coordinate_id": "time", "minimum_value": None, "maximum_value": None}],
+    }
+    described = {
+        "products": [{"product_id": "P", "datasets": [{"dataset_id": "ds", "variables": [var]}]}]
+    }
+    text = "\n".join(sources.check_marine(lambda p: described, ("P",), ("mlotst",)))
+    assert "`mlotst` (m)" in text and "None" not in text
+
+
+def test_the_marine_products_are_the_ones_the_catalogue_really_has():
+    ids = dict(sources.MARINE)
+    assert "MULTIOBS_GLO_BGC_CARBON_SURFACE_MYNRT_015_008" in ids  # found by search, 2026-11-30
+    assert not any("GLO_BIO_CARBON" in product for product in ids)  # the proposal's ID: not found
+    assert ids["MULTIOBS_GLO_BGC_CARBON_SURFACE_MYNRT_015_008"] == ("fgco2",)
+
+
+def test_the_biomass_check_says_how_many_datasets_the_search_returned_when_none_match():
+    def fetch(url):
+        return {"collections": [{"id": "a", "title": "Sea ice"}, {"id": "b", "title": "Snow"}]}
+
+    text = "\n".join(sources.check_biomass(fetch))
+    assert "no dataset" in text and "returned 2" in text and "Sea ice" in text
+
+
+def test_the_biomass_check_tells_an_empty_search_from_one_it_could_not_read():
+    assert "returned 0" in "\n".join(sources.check_biomass(lambda url: {"collections": []}))
+    unreadable = "\n".join(sources.check_biomass(lambda url: "<html>not json shaped</html>"))
+    assert "returned 0" in unreadable and "check the search URL" in unreadable
+
+
+def test_ceda_probe_reports_each_url_without_raising():
+    def probe(url):
+        if "catalogue" in url:
+            raise OSError("refused")
+        return 200, url
+
+    text = "\n".join(sources.check_ceda(probe))
+    assert "HTTP 200" in text and "unreachable (refused)" in text

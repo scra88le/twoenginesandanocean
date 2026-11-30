@@ -54,9 +54,16 @@ MARINE = (
     ("GLOBAL_MULTIYEAR_BGC_001_029", ("nppv",)),
     ("GLOBAL_ANALYSISFORECAST_PHY_001_024", ("mlotst", "uo", "vo")),
     ("GLOBAL_MULTIYEAR_PHY_001_030", ("mlotst",)),
-    ("MULTIOBS_GLO_BIO_CARBON_SURFACE_MYNRT_015_008", ("fgco2",)),
+    # PROPOSALS-v3 says `..._GLO_BIO_CARBON_...`, which is not in the catalogue; the search of
+    # 2026-11-30 found it as `..._GLO_BGC_CARBON_...`.
+    ("MULTIOBS_GLO_BGC_CARBON_SURFACE_MYNRT_015_008", ("fgco2",)),
 )
 ECOBASE_URLS = ("http://ecobase.ecopath.org/", "https://ecobase.ecopath.org/")
+# ESA CCI Biomass is not on the CDS (the search found nothing); I recall CEDA distributes it.
+CEDA_URLS = (
+    "https://data.ceda.ac.uk/neodc/esacci/biomass/data/agb/maps/",
+    "https://catalogue.ceda.ac.uk/",
+)
 
 Fetch = Callable[[str], Any]  # url -> parsed JSON; raises on any failure
 Check = tuple[str, Callable[[Fetch], list[str]]]
@@ -190,22 +197,24 @@ def check_egg4(fetch: Fetch) -> list[str]:
 
 
 def check_biomass(fetch: Fetch) -> list[str]:
-    """Find biomass datasets by searching the CDS catalogue (a guessed ID 404ed)."""
-    found: dict[str, str] = {}
+    """Find biomass datasets by searching the CDS catalogue (a guessed ID 404ed). Says how many
+    datasets the search returned, so an empty answer is told from one that was not understood."""
+    seen: dict[str, str] = {}
     for d in _walk_dicts(fetch(CDS_SEARCH + "biomass")):
         ident, title = d.get("id"), d.get("title")
-        if (
-            isinstance(ident, str)
-            and isinstance(title, str)
-            and "biomass" in (ident + title).lower()
-        ):
-            found.setdefault(ident, title)
-    if not found:
-        return ["- no dataset matching 'biomass' in the CDS catalogue"]
-    return [
-        *(f"- `{ident}`: {title}" for ident, title in list(found.items())[:15]),
-        "- Whether a 10-25 km aggregate exists, or only the 100 m maps, is on the dataset page.",
-    ]
+        if isinstance(ident, str) and isinstance(title, str):
+            seen.setdefault(ident, title)
+    found = {i: t for i, t in seen.items() if "biomass" in (i + t).lower()}
+    if found:
+        return [
+            *(f"- `{ident}`: {title}" for ident, title in list(found.items())[:15]),
+            "- Whether a 10-25 km aggregate exists, or only the 100 m maps: see the dataset page.",
+        ]
+    titles = ", ".join(f"'{t}'" for t in list(seen.values())[:5])
+    lines = [f"- no dataset matching 'biomass': the search returned {len(seen)} datasets {titles}"]
+    if not seen:
+        lines.append(f"- check the search URL and the response shape: `{CDS_SEARCH}biomass`")
+    return lines
 
 
 def check_marine(
@@ -226,19 +235,21 @@ def check_marine(
             if not dataset_id:
                 continue
             lines.append(f"- `{product}` dataset `{dataset_id}`")
+            seen: set[str] = set()  # a dataset lists its variables once per access service
             for var in _walk_dicts(ds):
                 if var.get("short_name") not in variables:
                     continue
                 found = True
-                span = next(
-                    (
-                        f", {_when(c.get('minimum_value'))} to {_when(c.get('maximum_value'))}"
-                        for c in _walk_dicts(var)
-                        if c.get("coordinate_id") == "time"
-                    ),
-                    "",
-                )
-                lines.append(f"  - `{var['short_name']}` ({var.get('units', '?')}){span}")
+                lo = hi = None
+                for c in _walk_dicts(var):
+                    if c.get("coordinate_id") == "time":
+                        lo, hi = c.get("minimum_value"), c.get("maximum_value")
+                        break
+                span = f", {_when(lo)} to {_when(hi)}" if lo is not None or hi is not None else ""
+                line = f"  - `{var['short_name']}` ({var.get('units', '?')}){span}"
+                if line not in seen:
+                    seen.add(line)
+                    lines.append(line)
         if not found:
             lines.append(f"- `{product}`: none of {', '.join(variables)} found")
     return lines
@@ -292,16 +303,30 @@ def check_marine_search(search: Callable[[str], Any] | None, texts: Sequence[str
     return lines
 
 
-def check_ecobase(probe: Callable[[str], tuple[int, str]]) -> list[str]:
+def check_reachable(probe: Callable[[str], tuple[int, str]], urls: Sequence[str]) -> list[str]:
     lines = []
-    for url in ECOBASE_URLS:
+    for url in urls:
         try:
             status, _final = probe(url)
             lines.append(f"- {url}: HTTP {status}")
         except Exception as e:  # reported, not raised
             lines.append(f"- {url}: unreachable ({e})")
-    lines.append("- The model-export web service is documented on the site; record its endpoint.")
     return lines
+
+
+def check_ecobase(probe: Callable[[str], tuple[int, str]]) -> list[str]:
+    return [
+        *check_reachable(probe, ECOBASE_URLS),
+        "- The model-export web service is documented on the site; record its endpoint.",
+    ]
+
+
+def check_ceda(probe: Callable[[str], tuple[int, str]]) -> list[str]:
+    return [
+        *check_reachable(probe, CEDA_URLS),
+        "- To my recollection CEDA distributes ESA CCI Biomass (`neodc/esacci/biomass`): confirm "
+        "the version, the resolution and the licence on its catalogue page.",
+    ]
 
 
 # ---- the one check that makes a real request (needs the CDS key) -------------------------
@@ -361,6 +386,7 @@ def default_checks(
         ("CAMS global greenhouse gas forecasts: land fluxes", check_cams),
         ("CAMS global GHG reanalysis (EGG4): a longer record?", check_egg4),
         ("ESA CCI biomass on the CDS", check_biomass),
+        ("ESA CCI biomass at CEDA", lambda _f: check_ceda(probe)),
         ("Copernicus Marine products", marine),
         ("EcoBase", lambda _f: check_ecobase(probe)),
     ]
