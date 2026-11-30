@@ -103,6 +103,25 @@ def test_download_state_brings_back_what_a_daily_run_needs(tmp_path):
     assert (raw / "pending.json").read_text() == '{"x": 1}'
 
 
+def test_the_daily_state_leaves_out_the_biosphere_maps_which_their_own_job_handles(tmp_path):
+    import json
+
+    from pipeline.layers import BIO
+
+    store = LocalStore(tmp_path / "bucket")
+    src = make_out(tmp_path / "src", [D1])
+    for lid in BIO:
+        (src / "fields" / D1 / f"{lid}.png").write_bytes(b"bio")
+    manifest = json.loads((src / "manifest.json").read_text())
+    manifest["built_layers"] = sorted({*manifest["built_layers"], *BIO})
+    (src / "manifest.json").write_text(json.dumps(manifest))
+    deploy.upload(store, src)
+    out = tmp_path / "out"
+    deploy.download_state(store, tmp_path / "raw", out)
+    assert (out / "fields" / D1 / "olr.png").is_file()
+    assert not any((out / "fields" / D1 / f"{lid}.png").exists() for lid in BIO)
+
+
 def test_an_empty_store_means_starting_from_nothing(tmp_path):
     logs = []
     assert (

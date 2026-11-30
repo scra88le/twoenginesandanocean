@@ -223,16 +223,16 @@ def test_the_default_window_is_365_dates(tmp_path):
     assert m["dates"] == days[2:]
 
 
-def test_engine_three_is_defined_but_a_group_without_layers_is_not_published():
+def test_engine_three_is_published_now_that_it_has_layers_and_sits_before_humans():
     from pipeline.layers import GROUP_BLURBS, GROUPS, MENU
 
     assert GROUPS[6] == "Engine three: life" and GROUP_BLURBS[6]
     manifest = publish.build_manifest(["2026-10-01"], "2026-10-02T00:00:00Z", ["olr"])
     used = {str(s.group) for s in LAYERS.values()}
     assert set(manifest["groups"]) == used  # an empty group would show a header over nothing
-    assert "6" not in manifest["groups"]  # until milestone 28 gives it a layer
-    # and its place in the menu is settled: after Water's layers, before the Humans group's
-    assert MENU.index("p_lift") < MENU.index("human_q")
+    assert "6" in manifest["groups"]  # milestone 28 gave it its first layers
+    # its place in the menu: after Water's layers, before the Humans group's
+    assert MENU.index("p_lift") < MENU.index("bio_gpp") < MENU.index("human_q")
 
 
 def test_every_group_the_manifest_publishes_has_its_name_and_blurb():

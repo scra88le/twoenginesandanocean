@@ -44,7 +44,7 @@ def test_point_fields_extend_the_legacy_layout_with_the_late_layers():
     from pipeline.points import LEGACY_POINT_FIELDS
 
     assert LEGACY_POINT_FIELDS == LEGACY
-    assert POINT_FIELDS == (*LEGACY, "human_work", "human_heat")
+    assert POINT_FIELDS == (*LEGACY, "human_work", "human_heat", "bio_gpp", "bio_reco", "bio_nee")
     assert set(POINT_FIELDS) == {*LAYERS, "t_skin", "j_opt"}
 
 
@@ -205,3 +205,35 @@ def test_tile_fields_takes_the_layouts_as_an_argument_for_a_generation_not_built
     assert tile_fields(middle, layouts) == ("a", "b", "c")
     with pytest.raises(ValueError, match="no known layout"):
         tile_fields(bytes(7 * TILE * TILE * 2), layouts)
+
+
+def test_every_published_point_layout_is_a_prefix_of_the_next():
+    from pipeline.points import POINT_LAYOUTS
+
+    assert [len(x) for x in POINT_LAYOUTS] == [27, 29, 32]  # milestones 1-24, 25, 28
+    for older, newer in zip(POINT_LAYOUTS, POINT_LAYOUTS[1:], strict=False):
+        assert newer[: len(older)] == older
+    assert POINT_LAYOUTS[-1] == POINT_FIELDS
+
+
+def test_the_default_series_rebuild_leaves_the_biosphere_layers_to_their_own_job(tmp_path):
+    import json
+
+    from pipeline.encode import scalar_png
+    from pipeline.layers import BIO
+    from pipeline.points import build_series
+
+    dates = ["2026-11-01", "2026-11-02"]
+    for d in dates:
+        (tmp_path / "fields" / d).mkdir(parents=True)
+        for lid in ("olr", *BIO):
+            (tmp_path / "fields" / d / f"{lid}.png").write_bytes(scalar_png(RAMP))
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"dates": dates, "built_layers": ["olr", *BIO]})
+    )
+    # The bio job rebuilds its own series (and the ERA5 build does not download its maps), so
+    # the daily ERA5 build must not write them a second time or blank them out.
+    assert build_series(tmp_path) == 648
+    assert (tmp_path / "series" / "olr").is_dir()
+    assert not any((tmp_path / "series" / lid).exists() for lid in BIO)
+    assert build_series(tmp_path, layers=list(BIO)) == 3 * 648  # asked for by name: built

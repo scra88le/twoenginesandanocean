@@ -80,6 +80,8 @@ gh secret set AWS_ACCESS_KEY_ID
 gh secret set AWS_SECRET_ACCESS_KEY
 gh secret set COPERNICUSMARINE_SERVICE_USERNAME   # the ocean overlay; optional
 gh secret set COPERNICUSMARINE_SERVICE_PASSWORD
+gh secret set ADSAPI_URL        # https://ads.atmosphere.copernicus.eu/api; the biosphere layers, optional
+gh secret set ADSAPI_KEY        # your ADS personal access token (a separate account from the CDS)
 gh variable set STORE_URL        --body "s3://earth-heat-engine"
 gh variable set S3_ENDPOINT_URL  --body "https://<account-id>.r2.cloudflarestorage.com"
 gh variable set DATA_URL         --body "https://<the bucket's public address>"
@@ -91,6 +93,8 @@ gh variable set DATA_URL         --body "https://<the bucket's public address>"
 | `CDSAPI_KEY` | secret | your CDS personal access token (the licences for both ERA5 daily-statistics datasets must already be accepted on the CDS website) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | secrets | the R2 API token's key pair |
 | `COPERNICUSMARINE_SERVICE_USERNAME`, `_PASSWORD` | secrets | a free Copernicus Marine account (register at https://data.marine.copernicus.eu). Optional: without them the daily run's `ocean` job is skipped with a notice and the site works without the ocean overlay |
+| `ADSAPI_URL`, `ADSAPI_KEY` | secrets | `https://ads.atmosphere.copernicus.eu/api` and the personal access token on your Atmosphere Data Store profile page (the ADS is a separate site and account from the CDS). Accept the licence of "CAMS global greenhouse gas forecasts" once, on its Download tab. Optional: without them the daily run's `bio` job is skipped with a notice and the site works without the biosphere layers |
+| `BIO_MASS_BASIS` | variable | optional: `co2` (the default) or `carbon`, whether CAMS's fluxes are CO₂ mass or carbon mass. Set it only if a run's log says world GPP is out of range and reading the other way would fit |
 | `STORE_URL` | variable | `s3://<bucket>` (optionally `s3://<bucket>/<prefix>`) |
 | `S3_ENDPOINT_URL` | variable | `https://<account-id>.r2.cloudflarestorage.com` (AWS S3: leave empty) |
 | `DATA_URL` | variable | the bucket's **public** address, no trailing slash |
@@ -146,6 +150,17 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
 - **The ocean overlay** is a second job in the same workflow, after the ERA5 build and never at the
   same time (both write the manifest). It runs even when the build failed, and a day it cannot
   download is logged as an error, retried the next run, and does not stop the other dates.
+- **The biosphere layers** (`bio_gpp`, `bio_reco`, `bio_nee`, milestone 28) are a third job, after
+  the ocean job and never alongside it. CAMS requests wait in the ADS queue for minutes to hours,
+  so the job never waits: it submits at most two requests (10 days each, newest first), keeps
+  their IDs in `state/bio/pending.json`, and collects the finished ones on the next run, saving
+  each day's 0.5° fluxes in `state/bio/{date}.npz`. Then it patches up to `bio_days` (15) published
+  dates that have a saved day and no layers yet, newest first. The first backfill of the whole
+  window therefore takes several runs (a few days, or run the workflow by hand). A date whose
+  world GPP is outside 60–300 TW is left without the layers and the run goes red, with the number
+  and a hint (`SOURCE_SIGN` for a non-positive total, `BIO_MASS_BASIS` when the other reading
+  would fit). `python -m pipeline.cli bio --store ... --rebuild --force [--basis carbon]` rebuilds
+  every date from the saved days with no download.
 - **The human layers** (the technosphere, milestones 24–25) come from grids kept in the store
   (`state/human/`): `human_YEAR.nc` (the energy year's components and monthly frames, ~5 MB)
   and `t_normal.nc` (the 1991–2020 monthly skin temperature). The daily job downloads them and

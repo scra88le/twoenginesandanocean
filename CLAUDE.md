@@ -13,7 +13,7 @@ Audience: informed non-specialists (energy professionals, students, climate-lite
 ## Working rules for Claude
 
 - Current work: docs/PROPOSALS-v2.md, milestones 14–22. Where it conflicts with this file, the proposal wins
-- Engine three, life (docs/PROPOSALS-v3.md, milestones 28–35; the plan is docs/PLAN-v3.md, its Phase 0 landed 2026-11-29: see `docs/DECISIONS.md`). Where it conflicts with this file, the proposal wins.
+- Engine three, life (docs/PROPOSALS-v3.md, milestones 28–35; the plan is docs/PLAN-v3.md, its Phase 0 landed 2026-11-29 and milestone 28, the land biosphere from CAMS, on 2026-11-30: see `docs/DECISIONS.md`). Where it conflicts with this file, the proposal wins.
 - Technosphere work (milestones 24–27, requested 2026-11-01): Kleidon's free-energy cascade for human energy use, filling the Humans group. It overrides the proposal's "human layers stay skipped".
 - Work milestone by milestone (see **Milestones**). Finish one, run its tests, then stop and summarise before starting the next.
 - **Test-first** for `pipeline.derived`, unit/sign conversions and encoding round-trips.
@@ -30,7 +30,7 @@ Audience: informed non-specialists (energy professionals, students, climate-lite
 
 ```
 /pipeline/pyproject.toml
-/pipeline/src/pipeline Python package: fetch.py, load.py, convert.py, tidy.py, derived.py, layers.py, info.py, encode.py, points.py, climatology.py, publish.py, validate.py, run.py, store.py, deploy.py, daily.py, ocean.py, human.py, sources.py, cli.py
+/pipeline/src/pipeline Python package: fetch.py, load.py, convert.py, tidy.py, derived.py, layers.py, info.py, encode.py, points.py, climatology.py, publish.py, validate.py, run.py, store.py, deploy.py, daily.py, ocean.py, bio.py, human.py, sources.py, cli.py
 /pipeline/tests        pytest
 /out                   local build output (git-ignored); the data root for `npm run dev`
 /web                   Vite + TypeScript front end
@@ -43,11 +43,11 @@ Audience: informed non-specialists (energy professionals, students, climate-lite
 /story                 01-fuel.md … 09-explore.md  (story-mode cards: front matter for the step's layer, overlays and view, then 60–100 words of text)
 /docs/DECISIONS.md     log of deviations and choices made during the build
 /.github/workflows/ci.yml       lint + tests for both stacks
-/.github/workflows/daily.yml    scheduled build, validate and upload; keep-alive; smoke test
+/.github/workflows/daily.yml    scheduled build, validate and upload; the ocean job and the biosphere job (`bio`, after `ocean`, skipped until the ADS secrets are set); keep-alive; smoke test
 /.github/workflows/site.yml     build the front end and publish it to GitHub Pages; smoke test
 /.github/workflows/human.yml    by hand, yearly: build the technosphere grids (EDGAR etc.) into the store
 /.github/workflows/compress-store.yml  by hand, once: store the chunks published before 2026-11-29 gzip-compressed
-/.github/workflows/check-sources.yml   by hand: ask the public catalogues what proposal v3's datasets are called; `probe_era5` makes one real request for the new ERA5 inputs
+/.github/workflows/check-sources.yml   by hand: ask the public catalogues what proposal v3's datasets are called; `probe_era5` makes one real request for the new ERA5 inputs, `probe_cams` one real request to the ADS for one CAMS forecast day (names, signs, mass basis, grid; docs/DECISIONS.md, 2026-11-30)
 /.github/workflows/human-publish.yml  by hand, after the grids: add the human layers to the published data (`human --sync`, no local data root)
 /docs/DEPLOY.md                 setting up the bucket, secrets and workflows; running it day to day
 /README.md                      what this is and where things are
@@ -75,9 +75,10 @@ python -m pipeline.cli upload --store s3://BUCKET --out ./out        # publish a
 python -m pipeline.cli daily --store s3://BUCKET [--days 10]         # the daily job: collect/submit, build, validate, publish
 pip install -e "./pipeline[ocean]"                                   # the ocean overlay needs the copernicusmarine toolbox
 python -m pipeline.cli ocean [--store s3://BUCKET] [--max-fetch 15]  # AMOC overlay for the published dates (Copernicus Marine GLO12)
+python -m pipeline.cli bio --store s3://BUCKET [--max-dates 15] [--basis co2|carbon] [--force] [--rebuild]  # land biosphere layers from CAMS for the published dates (needs ADSAPI_URL, ADSAPI_KEY); --rebuild: no ADS, from the saved days
 python -m pipeline.cli human-static [--fetch] [--inputs raw/human] [--year YYYY] [--store s3://BUCKET]  # technosphere grids (components + monthly frames) -> work/human/human_YEAR.nc + summary_YEAR.json [-> state/human/]
 python -m pipeline.cli compress-store [--store s3://BUCKET]          # one-off: rewrite the chunks already published gzip-compressed (the Compress stored chunks workflow)
-python -m pipeline.cli check-sources [--out work/source-checks.md] [--probe-era5]  # the Check sources workflow
+python -m pipeline.cli check-sources [--out work/source-checks.md] [--probe-era5] [--probe-cams] [--probe-cams-wait 60]  # the Check sources workflow
 python -m pipeline.cli human --out ./out [--store s3://BUCKET [--sync]] [--start 2026-07-28] [--force]  # add the human layers to published dates and the climate frames; then `upload`. --sync: pull what is needed from the store and publish the result (the Technosphere layers workflow)
 
 # Front end
@@ -122,6 +123,7 @@ pip install -e "./pipeline[tools]" && python pipeline/scripts/export_colormaps.p
 | EDGAR 2024 GHG CO2 sector gridmaps (`jeodpp.jrc.ec.europa.eu`, `bkl_*` sectors) | NetCDF in zips, CC BY 4.0 | Technosphere: fossil sector shares per country and spatial placement; bunkers = transport over the open ocean | annual (monthly files summed), to 2023 |
 | WRI Global Power Plant Database (`wri/global-power-plant-database` on GitHub) | CSV, CC BY 4.0 | Technosphere: where nuclear and bioenergy/geothermal conversion losses are released | static (2021) |
 | Natural Earth admin-0 countries 1:50m (`nvkelso/natural-earth-vector` on GitHub) | GeoJSON, public domain | Technosphere: country land area per 0.5° cell | static |
+| CAMS global greenhouse gas forecasts (`cams-global-greenhouse-gas-forecasts`, Atmosphere Data Store `ads.atmosphere.copernicus.eu`) | `ecmwf.datastores.Client`, free ADS account (`ADSAPI_URL`/`ADSAPI_KEY`; licence accepted once on the dataset's Download tab), CC BY 4.0 | The land biosphere: `aco2gpp` and `aco2rec` (accumulated kg m⁻² of CO₂, positive downward), the 00 UTC forecast of each UTC day at steps 0 and 24 h, 0.1° | 2024-03-01 on; ~1 day |
 | ENTSO-E Transparency | REST API, token | Later only: European daily wind/solar output | ~1 day |
 | Copernicus Marine GLO12 | `copernicusmarine` toolbox, free account (`COPERNICUSMARINE_SERVICE_USERNAME`/`_PASSWORD`); `GLOBAL_ANALYSISFORECAST_PHY_001_024`, dataset `cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m` | The ocean overlay: daily-mean `uo`, `vo`, 50 levels, 1/12°, Atlantic box | ~1 day |
 
@@ -154,7 +156,7 @@ pip install -e "./pipeline[tools]" && python pipeline/scripts/export_colormaps.p
 
 ## Layer catalogue
 
-27 layers in 5 groups (Engine one: surface to sky; Engine two: tropics to poles; The ocean; Water; Humans). Technical layers are `advanced` and sit under "More layers" in the menu (`pipeline.layers.ADVANCED`; menu order `MENU`). Inputs are ERA5 short names, or the converted names `olr`, `le`, `h` and `lw_up` for the four sign-flipped fields. **Range** is the *display* range. The *encode* range is separate and fixed (see **Encoding**). "auto" means the display range is the day's 2nd–98th percentile, symmetric about zero for diverging scales; the encode range is still fixed.
+30 layers in 6 groups (Engine one: surface to sky; Engine two: tropics to poles; The ocean; Water; Engine three: life; Humans). Technical layers are `advanced` and sit under "More layers" in the menu (`pipeline.layers.ADVANCED`; menu order `MENU`). Inputs are ERA5 short names, or the converted names `olr`, `le`, `h` and `lw_up` for the four sign-flipped fields. **Range** is the *display* range. The *encode* range is separate and fixed (see **Encoding**). "auto" means the display range is the day's 2nd–98th percentile, symmetric about zero for diverging scales; the encode range is still fixed.
 
 | ID | Layer | Group | Inputs | Units | Colour scale | Range |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -185,9 +187,13 @@ pip install -e "./pipeline[tools]" && python pipeline/scripts/export_colormaps.p
 | `net_sfc` | Net heat into the surface | 3 Ocean | `ssr` − `lw_up` − `le` − `h` | W m⁻² | balance | −200 to 200 |
 | `human_work` | Useful work from human energy use, W_u | 5 Humans | technosphere grids, ERA5 `skt` | W m⁻² | inferno, log | 0.001–100 |
 | `human_heat` | Waste heat from human energy use | 5 Humans | technosphere grids, ERA5 `skt` | W m⁻² | amp, log | 0.001–100 |
+| `bio_gpp` | Biosphere power, GPP | 6 Engine three | CAMS `aco2gpp` (`pipeline.bio`) | W m⁻² | viridis | 0–8 |
+| `bio_reco` | Free energy used up by respiration (advanced) | 6 Engine three | CAMS `aco2rec` | W m⁻² | magma | 0–8 |
+| `bio_nee` | Charging the chemical battery | 6 Engine three | `bio_gpp` − `bio_reco` | W m⁻² | balance, centred on 0 | −3 to 3 |
 
 - Every natural layer has an anomaly variant (`{layer}_anom`; `net_sfc` once the `str` climatology is in), **except the four vector layers** (`wind10`, `wind100`, `jet250`, `flux_e`): monthly means only give the speed of the mean vector, far below the mean of daily speeds (+1.8 m/s bias at 10 m, August 2026), so there is no honest climatology for them (decided 2026-10-19). Human layers have none either. That leaves 19 layers with anomalies (`pipeline.layers.ANOMALY`).
 - The four human layers (milestone 25) have `kind` (`flow` or `ratio`) in the manifest and modes Climate and Today (default Today), no anomaly. Their Climate frames are present-day typical months of the latest energy year (`climate_label`, e.g. "2024 energy use"), not 1991–2020 means; the legend says so. They exist for dates from 2026-07-28 (`human.HUMAN_START`).
+- The three biosphere layers (milestone 28) are land only (ocean masked from `g_max.png`, ERA5's land-sea mask), `kind` `flow`, Today mode only and no anomaly (the CAMS record starts in March 2024), encode ranges 0–15 (`bio_gpp`, `bio_reco`) and ±10 (`bio_nee`) W m⁻² in steps of 0.005, built in a separate job, not in the ERA5 build (see **Land biosphere**). They exist for the published dates the job has patched; Climate frames are milestone 29.
 - `p_lift` must be labelled "indicative" in the UI.
 - Colour scales must be perceptually uniform and colour-blind safe (matplotlib / cmocean equivalents).
 
@@ -247,6 +253,14 @@ All inputs are daily means in W m⁻² and K, taken from the converted fields, w
 - **A day:** its month's frame, the buildings' part times the weather factor w = (B + HDD + c CDD) / (B + E[HDD] + c E[CDD]) on the day's ERA5 skin temperature, with HDD below 15 °C, CDD above 22 °C, c = 0.5, B = 5 K (weather-independent use), and the expectations over the calendar month's 1991–2020 normal with a daily spread of 3 K (`derived.weather_factor`). Tested: w averages to 1 over a sample of normal days. A day exactly at its normal is slightly below its frame, because degree-days are convex.
 - **Checks:** a day's world primary power must be 12–25 TW (`human.P_RANGE_TW`), else its human layers are left out and the date publishes without them.
 
+**The biosphere: Kleidon's third engine** (milestone 28, `derived` section "the biosphere", data handling in `pipeline.bio`).
+
+- Photosynthesis stores free energy E_C = 478 kJ per mol C = 39.80 kJ per g C (`derived.E_CARBON`, a sixth of glucose's 2 870 kJ per mol); one g C m⁻² day⁻¹ is 0.4606 W m⁻². A flux in kg CO₂ m⁻² s⁻¹ is first × 12.011 / 44.009 (`CO2_TO_CARBON`, 0.27292) to carbon. `derived.carbon_power_from_mass_flux(x, basis)` takes `basis="co2"` or `"carbon"`.
+- **The mass basis is CO₂** (the probe of 2026-11-30: world GPP 101.6 TW as CO₂ mass against 372 TW as carbon, which is out of range). It is a switch (`bio.MASS_BASIS`, overridden by `BIO_MASS_BASIS`, `bio --basis`), applied only when layers are built: saved days keep the source's kg m⁻² s⁻¹, so changing it needs `bio --rebuild --force`, no download.
+- **Signs happen once, in `pipeline.bio`**: the ADS is positive downward, so GPP is positive and respiration negative, and `bio.SOURCE_SIGN = {gpp: +1, reco: −1}` makes both positive. `bio_nee` = `bio_gpp` − `bio_reco` (`derived.net_ecosystem_exchange`). It is **not** CAMS's own `aco2nee`, which differs cell by cell (relative rms 0.58 on 2026-11-20); the info panel says so.
+- **Check:** world GPP (area-weighted sum over land, `derived.world_power_tw`) must be 60–300 TW (`derived.BIO_RANGE_TW`), else the date is published without the three layers and the run goes red; the message points at `SOURCE_SIGN` for a non-positive total and at the mass basis when the other reading would fit.
+- Fixtures: 1 g C m⁻² day⁻¹ → 0.4606 W m⁻²; 1e-7 kg CO₂ m⁻² s⁻¹ → 1.086 W m⁻²; 125 Pg C yr⁻¹ → 157.6 TW and 0.309 W m⁻² over the whole Earth.
+
 ## Pipeline: daily run order
 
 `pipeline.cli daily` (`pipeline.daily.run_daily`), on a runner that is gone afterwards, so everything it needs comes from the object store:
@@ -297,6 +311,8 @@ All inputs are daily means in W m⁻² and K, taken from the converted fields, w
 /ocean/{YYYY-MM-DD}/{limb}_30d[_uv].png   the same for the 30-day mean ending on the date (once 24 of 30 days are in)
 /ocean/{YYYY-MM-DD}/{limb}_30d_ov[_uv].png   the mean's overturning part: each limb's transport minus H_limb × the whole column's mean velocity (`derived.overturning_part`), so the depth-uniform gyre flow is gone and the limbs cancel, then smoothed over each limb's water (`derived.masked_smooth`, Gaussian σ 2.5°, `ocean.OV_SIGMA_DEG`); the entry's `ov` is a version (`ocean.OV_VERSION`) and an older one is rebuilt
 /ocean/{YYYY-MM-DD}/section[_30d].json    the Atlantic's overturning streamfunction on a latitude-depth section: `{"psi": [level][lat], "upper_sv": [lat], "deep_sv": [lat]}`: ψ in tenths of a Sv at each level's bottom edge, and the two limbs' net northward transport per latitude in Sv (`derived.limb_transports_by_latitude`: ψ at 1,100 m, and the rest of the column), null where the basin has no water; grid in the manifest's `ocean.section_grid` (40° S–80° N in 0.5° bins, the model's depth edges)
+/state/bio/{YYYY-MM-DD}.npz               the day's 0.5° land fluxes `gpp`, `reco` (float32, kg m⁻² s⁻¹ in the source's mass basis, positive; pipeline-only), kept for the window
+/state/bio/pending.json                   in-flight ADS request IDs and their days (pipeline-only)
 /state/ocean/{YYYY-MM-DD}.npz             the day's 0.5° limb integrals, 26.5° N figures and latitude-depth ψ (pipeline-only), kept for the window; a save without ψ is fetched again
 /clim/{MM|year}/human_*.png         the human layers' Climate frames: the latest energy year's typical months (`clim.json` lists them and has a `human` block: year, label)
 /state/human/human_{year}.nc        the technosphere grids (pipeline-only): annual components and the 12 monthly frames, ~5 MB
@@ -308,9 +324,9 @@ All inputs are daily means in W m⁻² and K, taken from the converted fields, w
 Point and series chunks are little-endian uint16 and use the same per-layer packing and reserved codes as the PNGs (`pipeline.points`). In the bucket they are stored **gzip-compressed** (`.bin` under `points/`, `series/`, `clim/points/`, `clim/series/`, `clim/year/series/`; `store.is_gzipped`) with `Content-Encoding: gzip`, which browsers undo themselves; `./out` and a `file://` store keep them plain. The compressed form is deterministic, so `deploy` compares what the store keeps (`put_if_changed`) and an unchanged chunk is not rewritten. Chunks published before 2026-11-29 are plain until `compress-store` has run; both read the same.
 
 - Tiles: 36 × 18; tile (tx, ty) covers grid columns 20·tx … 20·tx + 19 and rows 20·ty … 20·ty + 19 (row 0 is the north). Within a tile, cells are row-major.
-- Point chunk: the fields in the manifest's `points.fields` order (the 25 original layers, then the extras `t_skin` = T_s and `j_opt` = J_opt, which the readout needs but which aren't map layers, then the layers added later, `human_work` and `human_heat`), field-major. Layers not built yet are code 0. Extras are computed in `pipeline.derived` and their encodings are in the manifest's `points.extras`. A chunk written before milestone 25 is a prefix of the current layout (`points.LEGACY_POINT_FIELDS`, 27 fields): the front end reads its missing fields as no data, and `human` upgrades the chunks of the dates it fills. Each later generation of layers is appended to `layers.LATE_POINT_GENERATIONS` (and goes at the end of `_SPECS`), and `points.POINT_LAYOUTS` lists every layout, told apart by length. Appending a layer to `LAYERS` alone would put it before the extras and break every published chunk.
+- Point chunk: the fields in the manifest's `points.fields` order (the 25 original layers, then the extras `t_skin` = T_s and `j_opt` = J_opt, which the readout needs but which aren't map layers, then the layers added later: `human_work` and `human_heat` (milestone 25), then `bio_gpp`, `bio_reco` and `bio_nee` (milestone 28, 32 fields in all)), field-major. Layers not built yet are code 0. Extras are computed in `pipeline.derived` and their encodings are in the manifest's `points.extras`. A chunk written before milestone 25 is a prefix of the current layout (`points.LEGACY_POINT_FIELDS`, 27 fields): the front end reads its missing fields as no data, and `human` upgrades the chunks of the dates it fills. Each later generation of layers is appended to `layers.LATE_POINT_GENERATIONS` (and goes at the end of `_SPECS`), and `points.POINT_LAYOUTS` lists every layout, told apart by length. Appending a layer to `LAYERS` alone would put it before the extras and break every published chunk.
 - Series chunk: `EHS1`, uint32 n, n uint32 dates as YYYYMMDD, then n × 400 codes, date-major. The dates are in the file because published dates can have gaps, and so a series file is self-consistent whatever the manifest says at that moment. Each file is replaced atomically.
-- Series are rebuilt from the published PNGs after each backfill pass that published something, after `build`, and by `rebuild` / `series`.
+- Series are rebuilt from the published PNGs after each backfill pass that published something, after `build`, and by `rebuild` / `series`. The biosphere series are the exception: `build_series` leaves `bio_*` out unless asked, and the daily build does not download their maps; the `bio` job builds them.
 
 ### Validation (per date)
 
@@ -341,7 +357,7 @@ Full-bleed dark map with six overlays:
 
 ### Layer menu
 
-- Layers in the groups of the catalogue (5 today; group 6, Engine three, is defined but not published until it has a layer, and the menu orders groups by where their first layer sits in `MENU`, not by number, so it will sit between Water and Humans), each group with a one-line explanation (manifest `groups`), each layer with a one-line description (plain name first) and an (i) info button. `advanced` layers are collapsed under "More layers" in each group; the group opens by itself when the active layer is one of them.
+- Layers in the groups of the catalogue (6 since milestone 28; the menu orders groups by where their first layer sits in `MENU`, not by number, so Engine three sits between Water and Humans), each group with a one-line explanation (manifest `groups`), each layer with a one-line description (plain name first) and an (i) info button. `advanced` layers are collapsed under "More layers" in each group; the group opens by itself when the active layer is one of them.
 - One raster active at a time.
 - Overlay toggles:
   - Wind particles, with a level selector (10 m / 100 m / 250 hPa), usable over any raster.
@@ -434,6 +450,15 @@ The two limbs of the Atlantic overturning (AMOC) from Copernicus Marine GLO12 (d
 - **AMOC panel:** an "AMOC section" button in the same row opens `#amoc` (`web/src/amocpanel.ts`): first the conveyor belt, the upper and deep limbs' net transport at each latitude (summed across the whole basin, so eddies and gyres cancel; a ribbon as thick as the transport with arrowheads for the direction, binned to 5°), then the Atlantic's overturning streamfunction ψ(latitude, depth) for the map's date as a canvas heat map (warm clockwise, cold counter-clockwise, fixed ±25 Sv, a dashed line at 26.5° N, square-root depth axis), the strength at each latitude below it (uPlot), then the strength across 26.5° N for every date with ocean data, daily (thin) and 30-day mean (thick), each with the numbers as text. The section reads `ocean/{date}/section[_30d].json`; Climate shows the newest 30-day mean. The trend reads only the manifest's `ocean.dates`. It shares the zonal panel's place, so opening one closes the other. No URL state.
 - **Legend:** a swatch per limb drawn and "Ocean overturning (GLO12, 30-day mean to DATE): across 26.5° N, upper limb X Sv north, deep limb Y Sv south; AMOC Z Sv at D m". A date without the mean falls back to daily with a note; a date without currents says so; Climate mode says there is no 1991–2020 normal and draws the newest 30-day mean. Hover: each limb's transport, speed and direction ("Upper limb: 220 m²/s, 0.20 m/s toward N").
 - **Tour:** steps switch it off (the cards don't list it).
+
+### Land biosphere
+
+CAMS gross primary production and ecosystem respiration for the published dates (docs/PROPOSALS-v3.md F16 part 1; `pipeline.bio`, no front-end code yet beyond the manifest-driven menu, legend and info panel).
+
+- **A third job in `daily.yml`**, after `build` and `ocean` and never alongside them (all three write the manifest), skipped with a notice until `ADSAPI_URL` and `ADSAPI_KEY` are set. A failure in it leaves every date published without these layers, never the reverse.
+- **It never waits on the ADS queue.** `bio.advance` collects the pending requests (`state/bio/pending.json`): a finished one is downloaded, reduced to one saved 0.5° day per day (`regrid_half_degree`: `ocean.regridder` over the 0.1° grid, longitudes rolled to −180…180 with a wrapped column each side) and deleted; a failed or expired one is forgotten and its days asked for again. Then missing days are requested, newest first, 10 days a request, at most two waiting (`MAX_QUEUED`), only from 2024-03-01 (`CAMS_START`). Request: `variable` = the two accumulated fluxes, `date` = a range, `leadtime_hour` 0 and 24, `data_format` netcdf; there is no `time` key. A day's total is the accumulation at step 24 minus step 0 over 86 400 s; the loader refuses other steps or units.
+- **Order in a run** (`bio.run_bio_daily`): check the ADS key (nothing changes if bad); download the manifest and `pending.json`; advance; put the new saved days in the store, then `pending.json`; pick up to 15 published dates (`--max-dates`) that have a saved day and no layers, newest first, validating each from its saved day and `g_max.png` before downloading its 648 point chunks; download those chunks, every existing `bio_*.png` (for the series) and `clim/clim.json` (so the manifest keeps its `clim` block); write the PNGs, patch the point chunks, rebuild the three series, `refresh_manifest` (last); upload (manifest last); delete saved days older than the window. The first backfill of the window therefore takes several runs.
+- The run logs, per date, world GPP, respiration and net in TW, the share of land cells with net release, clipped values and the largest values, and at the end the PNG sizes and the number of series and point-chunk files written (`BioRun.measured`): the numbers the storage and write budget needs.
 
 ### Story mode
 
@@ -549,6 +574,7 @@ Phone layout under 700 px:
     - **Today:** the date's month frame times an ERA5 temperature factor (heating and cooling degree-days on the building and electricity components), normalised so a month's days average to its frame. No "Today vs normal" for the human layers: it would show only the temperature model.
 26. Wealth stock (planned): `human_wealth` (Garrett, accumulated real output), P ÷ λ in the readout.
 27. Technosphere front end (planned): the cascade presentation, flows and stock kept apart; the readout's Humans row.
+28. Biosphere foundations (docs/PROPOSALS-v3.md F15, F16 part 1): (**Code and tests done** 2026-11-30, see `docs/DECISIONS.md`. `derived` section "the biosphere" test-first; `pipeline.bio` (loader, regrid, saved days, non-blocking ADS requests, the job); `bio_gpp`, `bio_reco`, `bio_nee` in group 6; `bio` command and daily job; `probe_cams` in Check sources, which ran live on 2026-11-30 and fixed the request, names, signs and mass basis. **Open:** the job has never run against the real ADS beyond that probe (everything else is tested against fakes and synthetic files); needs a first real run, then the numbers the log gives: world GPP on a northern-summer date, the encode ranges, PNG sizes, storage and writes, to correct the budget table.)
 
 ## Acceptance criteria
 

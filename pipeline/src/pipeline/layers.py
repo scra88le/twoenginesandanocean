@@ -72,10 +72,12 @@ MENU = (
     "wind10", "wind100",
     "net_sfc",
     "precip", "tcwv", "p_lift",
+    "bio_gpp", "bio_nee", "bio_reco",
     "human_q", "human_work", "human_heat", "human_ratio",
 )  # fmt: skip
 ADVANCED = (
     "j_conv", "lh", "sh", "asr_toa", "olr", "t_emit", "diss_bl", "wind10", "wind100", "p_lift",
+    "bio_reco",
 )  # fmt: skip
 
 _W = "W m-2"
@@ -239,6 +241,43 @@ _SPECS = [
         anomaly=False,
         kind="flow",
     ),  # fmt: skip
+    # The land biosphere, the third engine (milestone 28): CAMS gross primary production and
+    # ecosystem respiration as free energy (E_C per carbon fixed). Land only; Today only until
+    # their typical months exist (milestone 29). After the human layers in the point chunks.
+    LayerSpec(
+        "bio_gpp",
+        "Biosphere power, GPP",
+        6,
+        _W,
+        "viridis",
+        (0, 8),
+        (0, 15),
+        anomaly=False,
+        kind="flow",
+    ),  # fmt: skip
+    LayerSpec(
+        "bio_reco",
+        "Free energy used up by respiration",
+        6,
+        _W,
+        "magma",
+        (0, 8),
+        (0, 15),
+        anomaly=False,
+        kind="flow",
+    ),  # fmt: skip
+    LayerSpec(
+        "bio_nee",
+        "Charging the chemical battery",
+        6,
+        _W,
+        "balance",
+        (-3, 3),
+        (-10, 10),
+        centre=0,
+        anomaly=False,
+        kind="flow",
+    ),  # fmt: skip
 ]
 
 
@@ -251,6 +290,7 @@ RESOLUTION = {
     "diss_bl": 0.002, "tcwv": 0.05, "precip": 0.002, "p_lift": 0.002, "div_e": 1.0,
     "flux_e": 1e6, "human_q": 0.002, "human_ratio": 0.002, "net_sfc": 0.25,
     "human_work": 0.002, "human_heat": 0.002,
+    "bio_gpp": 0.005, "bio_reco": 0.005, "bio_nee": 0.005,
 }  # fmt: skip
 UV_RESOLUTION = {"wind10": 0.1, "wind100": 0.1, "jet250": 0.1, "flux_e": 1e6}
 
@@ -268,6 +308,9 @@ ANOMALY_DISPLAY: dict[str, float] = {
 }  # fmt: skip
 
 
+# The land biosphere (group 6, from CAMS): Today only until milestone 29's typical months.
+BIO = ("bio_gpp", "bio_reco", "bio_nee")
+
 # Layers whose idea shows in the climatology, so they open in Climate mode (PROPOSALS-v2 F1).
 CLIMATE_FIRST = ("net_toa", "carnot", "g_max", "div_e", "net_sfc")
 # Daily values test a theory meant for means against single days: offered in Climate only.
@@ -278,6 +321,8 @@ TODAY_ONLY = ("flux_e",)
 
 def _modes(s: LayerSpec) -> tuple[tuple[str, ...], str | None]:
     """The timescales the UI offers for a layer, and the one it opens in."""
+    if s.id in BIO:  # no record long enough for typical months yet (milestone 29)
+        return ("today",), "today"
     if not s.anomaly:  # the human layers: typical months of present-day use, and the days
         return ("climate", "today"), "today"
     if s.id in CLIMATE_ONLY:
@@ -316,7 +361,10 @@ HUMAN = tuple(i for i, s in LAYERS.items() if s.group == 5)
 # per generation, oldest first. A milestone that adds map layers appends a tuple here AND puts
 # the layers at the end of `_SPECS`: appending to `LAYERS` alone would put them before the
 # extras and break every chunk already published.
-LATE_POINT_GENERATIONS: tuple[tuple[str, ...], ...] = (("human_work", "human_heat"),)
+LATE_POINT_GENERATIONS: tuple[tuple[str, ...], ...] = (
+    ("human_work", "human_heat"),  # milestone 25
+    BIO,  # milestone 28
+)
 LATE_POINT_LAYERS = tuple(lid for generation in LATE_POINT_GENERATIONS for lid in generation)
 VECTOR = tuple(i for i, s in LAYERS.items() if s.uv_encode is not None)
 ANOMALY = tuple(i for i, s in LAYERS.items() if s.anomaly_encode is not None)

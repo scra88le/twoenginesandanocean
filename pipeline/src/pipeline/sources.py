@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Sequence
@@ -366,6 +367,260 @@ def probe_era5(client: Any, work: Path, day: date | None = None) -> list[str]:
     ]
 
 
+# ---- the CAMS probe: one real request to the ADS (needs its key and licence) -------------
+
+
+def _area_mean(da: Any) -> float:
+    """The cos(latitude)-weighted mean of a 2-D (latitude, longitude) array, ignoring NaN."""
+    lat = next(d for d in da.dims if str(d).startswith("lat"))
+    da = da.transpose(lat, ...)
+    w = np.cos(np.radians(da[lat].values))[:, None] * np.ones(da.shape)
+    x = da.values.astype("float64")
+    ok = np.isfinite(x)
+    return float(np.sum(np.where(ok, x, 0.0) * w) / np.sum(w * ok))
+
+
+def _earth_area() -> float:
+    from .derived import EARTH_RADIUS
+
+    return 4 * np.pi * EARTH_RADIUS**2
+
+
+def _balance_lines(totals: dict[str, Any], coefficient: Any = None) -> list[str]:
+    """Is NEE the sum of GPP and respiration? Compares the day totals cell by cell (area
+    weighted, over cells with any production or respiration) with candidate formulas, as the
+    rms residual relative to the rms of NEE, so the formula the data follow shows as the
+    smallest. With the adjustment coefficient c, tests whether it explains the difference."""
+    names = {k: next((n for n in totals if k in n.lower()), None) for k in ("gpp", "rec", "nee")}
+    if None in names.values():
+        return []
+    gpp, reco, nee = (totals[names[k]].transpose("latitude", ...) for k in ("gpp", "rec", "nee"))
+    w = np.cos(np.radians(gpp["latitude"].values))[:, None] * np.ones(gpp.shape)
+    g, r, n = (np.asarray(x.values, dtype="float64") for x in (gpp, reco, nee))
+    c = None
+    if coefficient is not None:
+        coefficient = coefficient.transpose("latitude", ...)
+        c = np.asarray(coefficient.values, dtype="float64")
+        if c.shape != g.shape:
+            c = None
+    cells = np.isfinite(g) & np.isfinite(r) & np.isfinite(n) & ((abs(g) + abs(r)) > 0)
+    if not cells.any():
+        return ["- balance check: no cells with production or respiration"]
+    w = np.where(cells, w, 0.0)
+
+    def rel(model: np.ndarray) -> float:
+        resid = np.where(cells, n - model, 0.0)
+        return float(np.sqrt(np.sum(w * resid**2) / np.sum(w * np.where(cells, n, 0.0) ** 2)))
+
+    gc = np.where(cells, g, 0.0)
+    k = float(np.sum(w * gc * np.where(cells, n - r, 0.0)) / np.sum(w * gc**2))
+    candidates = {"GPP + Reco": g + r, "Reco + k x GPP, k fitted": r + k * g}
+    lines = [f"- fitted k = {k:.3f}"]
+    if c is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            candidates["Reco + c x GPP"] = r + c * g
+            candidates["c x (GPP + Reco)"] = c * (g + r)
+            candidates["Reco + GPP / c"] = r + np.where(c != 0, g / c, 0.0)
+        used = cells & (g > 0) & np.isfinite(c)
+        if used.any():
+            mean = np.sum(np.where(used, c * g, 0.0) * w) / np.sum(np.where(used, g, 0.0) * w)
+            lines.append(
+                f"- adjustment coefficient c over producing cells: min {c[used].min():.3f},"
+                f" mean (weighted by GPP) {mean:.3f}, max {c[used].max():.3f}"
+            )
+    lines += [f"- NEE = {label}: relative residual {rel(m):.4f}" for label, m in candidates.items()]
+    return lines
+
+
+def describe_cams_file(path: Path) -> list[str]:
+    """What a CAMS download contains: dimensions and coordinates, each variable's attributes,
+    its global mean at each step, and, for the step 24 minus step 0 difference, what it comes to
+    in TW if the mass is carbon and if it is CO2, so the sign and the mass basis show up as
+    numbers that look right or wrong (world GPP is about 157 TW as carbon)."""
+    import tempfile
+    import zipfile
+
+    import xarray as xr
+
+    from .derived import SECONDS_PER_DAY, carbon_power_from_mass_flux
+
+    with tempfile.TemporaryDirectory() as tmp:
+        paths = [path]
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as zf:
+                names = [n for n in zf.namelist() if n.endswith(".nc") and "/" not in n]
+                paths = [Path(zf.extract(n, tmp)) for n in names]
+        lines: list[str] = []
+        totals: dict[str, Any] = {}  # variable -> its day total (step 24 minus step 0), 2-D
+        coefficient: Any = None  # the adjustment coefficient, 2-D
+        for p in paths:
+            head = p.read_bytes()[:8]
+            lines.append(f"- file `{p.name}` starts with {head!r}")
+            try:
+                ds = xr.open_dataset(p)
+            except Exception as e:  # noqa: BLE001 - say what the file was, then go on
+                lines.append(f"- ERROR: could not read it as NetCDF: {type(e).__name__}: {e}")
+                continue
+            with ds:
+                lines.append(f"- dimensions: {dict(ds.sizes)}")
+                for name, coord in ds.coords.items():
+                    if coord.size:
+                        first, last = coord.values.flat[0], coord.values.flat[-1]
+                        lines.append(f"- coordinate `{name}` ({coord.size}): {first} ... {last}")
+                for name, da in ds.data_vars.items():
+                    keep = ("units", "long_name", "standard_name", "GRIB_shortName", "GRIB_name",
+                            "GRIB_stepType", "GRIB_paramId")  # fmt: skip
+                    attrs = {k: da.attrs[k] for k in keep if k in da.attrs}
+                    da = da.squeeze(drop=True)
+                    extra = [d for d in da.dims if not str(d).startswith(("lat", "lon"))]
+                    head = f"- `{name}` {attrs}, dims {tuple(da.dims)}"
+                    text = f"{name} {attrs.get('long_name', '')}".lower()
+                    if "coef" in text:
+                        coefficient = da.isel({d: -1 for d in extra}).load()
+                    elif len(extra) == 1 and da.sizes[extra[0]] >= 2:
+                        last, first = da.isel({extra[0]: -1}), da.isel({extra[0]: 0})
+                        totals[str(name)] = (last - first).load()
+                    if len(extra) != 1 or da.sizes[extra[0]] < 2:
+                        mean = _area_mean(da.isel({d: 0 for d in extra}))
+                        lines.append(f"{head}: global mean {mean:.6g}")
+                        continue
+                    step = extra[0]
+                    means = [_area_mean(da.isel({step: k})) for k in range(da.sizes[step])]
+                    by_step = ", ".join(
+                        f"{da[step].values[k]}: {m:.6g}" for k, m in enumerate(means)
+                    )
+                    rate = (means[-1] - means[0]) / SECONDS_PER_DAY  # per second, if 24 h apart
+                    area_tw = _earth_area() / 1e12
+                    tw = {
+                        basis: float(carbon_power_from_mass_flux(rate, basis)) * area_tw
+                        for basis in ("carbon", "co2")
+                    }
+                    sign = "negative" if rate < 0 else "positive"
+                    lines.append(
+                        f"{head}: global mean by {step} {by_step}; last minus first / 86400 s = "
+                        f"{rate:.4g} per second ({sign}) = {tw['carbon']:.1f} TW (if carbon mass),"
+                        f" {tw['co2']:.1f} TW (if CO2 mass)"
+                    )
+        lines.extend(_balance_lines(totals, coefficient))
+        return lines
+
+
+def describe_form(form: Any, limit: int = 12) -> list[str]:
+    """The widgets of a catalogue form (`form.json`): each key a request may carry, its type and
+    its first few values, so a request is written against the dataset's real keys."""
+    lines = []
+    for widget in _walk_dicts(form):
+        name = widget.get("name")
+        if not isinstance(name, str) or not isinstance(widget.get("type"), str):
+            continue
+        details = widget.get("details") or {}
+        values = [
+            v for v in strings_in({k: x for k, x in details.items() if k != "text"})
+            if len(v) < 60
+        ]  # fmt: skip
+        shown = ", ".join(values[:limit]) + (" ..." if len(values) > limit else "")
+        shown = shown or json.dumps(details, default=str)[:200]
+        lines.append(f"- `{name}` ({widget['type']}): {shown}")
+    return lines or ["- no widgets found in the form"]
+
+
+def probe_cams(
+    client: Any,
+    work: Path,
+    day: date | None = None,
+    wait_s: float = 3600.0,
+    poll_s: float = 30.0,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.monotonic,
+) -> list[str]:
+    """One real request to the ADS for one forecast day: who the key belongs to, which
+    licences are accepted, what the request would cost, then the file's contents
+    (`describe_cams_file`). Each stage reports instead of raising; a request still queued at
+    `wait_s` seconds is left running and reported with its ID."""
+    from . import bio
+
+    day = day or date.today() - timedelta(days=10)
+    variables = [*bio.ACCUMULATED.values(), *bio.PROBE_EXTRA]
+    request = bio.build_request([day], variables)
+    lines = [f"- dataset `{bio.ADS_COLLECTION}`, forecast day {day}, request {json.dumps(request)}"]
+
+    def stage(label: str, call: Callable[[], Any], show: bool = True) -> Any:
+        try:
+            result = call()
+        except Exception as e:  # noqa: BLE001 - the server's words are the finding
+            lines.append(f"- {label}: ERROR {type(e).__name__}: {e}")
+            raise _Stop from e
+        lines.append(f"- {label}: {json.dumps(result, default=str)[:600] if show else 'ok'}")
+        return result
+
+    try:
+        try:
+            stage("authentication", lambda: bool(client.check_authentication()) or True, show=False)
+            lines[-1] = "- authentication: ok"  # the response names the account: not reported
+        except _Stop:
+            lines.append(
+                "- Check the ADSAPI_URL and ADSAPI_KEY secrets (the key is on your ADS profile)."
+            )
+            return lines
+        try:
+            accepted = client.get_accepted_licences()
+            ids = [f"{x.get('id')} r{x.get('revision')}" for x in accepted if isinstance(x, dict)]
+            lines.append(f"- licences accepted: {', '.join(ids) or 'none'}")
+        except Exception as e:  # noqa: BLE001 - informative only
+            lines.append(f"- licences accepted: ERROR {type(e).__name__}: {e}")
+        # Validate before queueing: a key the dataset's form does not have is dropped, and
+        # the request is validated again, so one run learns every key that is wrong.
+        for _ in range(8):
+            costs = stage(
+                "estimated cost", lambda: client.estimate_costs(bio.ADS_COLLECTION, request)
+            )
+            if costs.get("request_is_valid", True):
+                break
+            reason = str(costs.get("invalid_reason", ""))
+            bad = re.search(r"Invalid key name: '([^']+)'", reason)
+            if not bad or bad.group(1) not in request:
+                lines.append(f"- the request is not valid: {reason}; not submitted")
+                return lines
+            del request[bad.group(1)]
+            lines.append(f"- dropped `{bad.group(1)}` (not a key of this dataset's form)")
+        else:
+            lines.append("- the request is still not valid after dropping keys; not submitted")
+            return lines
+        lines.append(f"- request as validated: {json.dumps(request)}")
+        remote = stage("submitted", lambda: client.submit(bio.ADS_COLLECTION, request), show=False)
+        request_id = remote.request_id
+        lines[-1] = f"- submitted: request {request_id}"
+        started = now()
+        while True:
+            st = client.get_remote(request_id).status
+            if st == "successful":
+                break
+            if st in ("failed", "rejected", "dismissed"):
+                lines.append(f"- request {request_id}: {st}")
+                return lines
+            if now() - started >= wait_s:
+                lines.append(
+                    f"- request {request_id} is still {st} after {wait_s / 60:.0f} min and keeps"
+                    " running at the ADS; read it later with the same key"
+                )
+                return lines
+            sleep(poll_s)
+        work.mkdir(parents=True, exist_ok=True)
+        target = work / "probe_cams.nc"
+        client.get_remote(request_id).download(str(target))
+        lines.append(f"- downloaded {target.stat().st_size} bytes")
+        lines.extend(describe_cams_file(target))
+    except _Stop:
+        pass
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"- ERROR: {type(e).__name__}: {e}")
+    return lines
+
+
+class _Stop(Exception):
+    """A probe stage failed and said so in the report."""
+
+
 # ---- the report --------------------------------------------------------------------------
 
 
@@ -374,6 +629,7 @@ def default_checks(
     probe: Callable[[str], tuple[int, str]] = http_probe,
     era5_probe: Callable[[], list[str]] | None = None,
     search: Callable[[str], Any] | None = None,
+    cams_probe: Callable[[], list[str]] | None = None,
 ) -> tuple[Check, ...]:
     def marine(_fetch: Fetch) -> list[str]:
         return [
@@ -392,6 +648,8 @@ def default_checks(
     ]
     if era5_probe is not None:
         checks.append(("ERA5 probe: one real daily_sum request", lambda _f: era5_probe()))
+    if cams_probe is not None:
+        checks.append(("CAMS probe: one real request, one forecast day", lambda _f: cams_probe()))
     return tuple(checks)
 
 

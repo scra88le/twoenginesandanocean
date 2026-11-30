@@ -1,0 +1,280 @@
+"""Fetching CAMS without waiting on the ADS queue: requests are remembered in `pending.json`,
+collected on a later run, and reduced to saved 0.5 degree days (milestone 28).
+
+The ADS is not reachable from the sandbox this was written in, so it is a fake with a queue.
+"""
+
+import json
+import shutil
+from datetime import date, timedelta
+
+import numpy as np
+import pytest
+from _cams import cams_file
+
+from pipeline import bio
+
+
+def days(first, n):
+    return [first + timedelta(days=k) for k in range(n)]
+
+
+class Job:
+    def __init__(self, request_id, request, polls_until_done, outcome):
+        self.request_id, self.request = request_id, request
+        self.polls, self.outcome = polls_until_done, outcome
+        self.seen = 0
+
+    @property
+    def status(self):
+        self.seen += 1
+        if self.outcome != "successful":
+            return self.outcome if self.seen > self.polls else "accepted"
+        return "successful" if self.seen > self.polls else "accepted"
+
+
+class FakeQueue:
+    """An ADS with a queue: a request is `accepted` for `polls_until_done` polls, then done."""
+
+    def __init__(self, tmp_path, polls_until_done=1, outcome="successful"):
+        self.tmp, self.polls, self.outcome = tmp_path, polls_until_done, outcome
+        self.jobs: dict[str, Job] = {}
+        self.submitted: list[dict] = []
+        self.submit_error: Exception | None = None
+        self.download_error: Exception | None = None
+        self.bad_file = False
+        self.scale = 1.0  # the synthetic files' flux scale
+
+    def submit(self, collection, request):
+        assert collection == "cams-global-greenhouse-gas-forecasts"
+        if self.submit_error:
+            raise self.submit_error
+        job = Job(f"job-{len(self.jobs) + 1}", request, self.polls, self.outcome)
+        self.jobs[job.request_id] = job
+        self.submitted.append(request)
+        return job
+
+    def get_remote(self, request_id):
+        job = self.jobs[request_id]
+        queue = self
+
+        class Remote:
+            status = property(lambda self: job.status)
+
+            def download(self, target):
+                if queue.download_error:
+                    raise queue.download_error
+                if queue.bad_file:
+                    open(target, "wb").write(b"not a netcdf")
+                    return target
+                first, last = (date.fromisoformat(x) for x in job.request["date"][0].split("/"))
+                n = (last - first).days + 1
+                where = queue.tmp / f"{request_id}.nc"
+                path, _, _ = cams_file(where, days(first, n), scale=queue.scale)
+                shutil.copy(path, target)
+                return target
+
+        return Remote()
+
+
+def request_days(request):
+    first, last = (date.fromisoformat(x) for x in request["date"][0].split("/"))
+    return days(first, (last - first).days + 1)
+
+
+# ---- what to ask for ---------------------------------------------------------------------
+
+
+def test_missing_days_are_planned_as_runs_of_consecutive_days_newest_first():
+    missing = days(date(2026, 11, 1), 3) + days(date(2026, 11, 10), 2) + [date(2026, 11, 20)]
+    chunks = bio.plan_chunks(missing, chunk_days=10)
+    assert chunks == [
+        [date(2026, 11, 20)],
+        [date(2026, 11, 10), date(2026, 11, 11)],
+        days(date(2026, 11, 1), 3),
+    ]
+
+
+def test_a_long_run_is_cut_into_chunks_of_at_most_chunk_days_newest_first():
+    chunks = bio.plan_chunks(days(date(2026, 10, 1), 25), chunk_days=10)
+    assert [len(c) for c in chunks] == [10, 10, 5]
+    assert chunks[0][-1] == date(2026, 10, 25) and chunks[-1][0] == date(2026, 10, 1)
+    assert all(c == sorted(c) for c in chunks)
+
+
+def test_nothing_missing_plans_nothing():
+    assert bio.plan_chunks([], chunk_days=10) == []
+
+
+def test_cams_starts_in_march_2024():
+    assert bio.CAMS_START == date(2024, 3, 1)
+
+
+# ---- one pass ----------------------------------------------------------------------------
+
+
+def test_a_first_pass_submits_at_most_two_requests_newest_first_and_does_not_wait(tmp_path):
+    ads = FakeQueue(tmp_path)
+    wanted = days(date(2026, 10, 1), 35)
+    result = bio.advance(ads, wanted, tmp_path / "state", max_queued=2, chunk_days=10)
+    assert len(ads.submitted) == 2 and len(result.submitted) == 2
+    first = [request_days(r) for r in ads.submitted]
+    assert first[0][-1] == date(2026, 11, 4)  # the newest day is in the first request
+    assert first[0][0] == date(2026, 10, 26) and first[1][-1] == date(2026, 10, 25)
+    assert result.saved == []
+    assert all(j.seen == 0 for j in ads.jobs.values())  # nothing was polled: it just submitted
+
+
+def test_a_request_asks_for_the_two_fluxes_over_its_days_and_nothing_else(tmp_path):
+    ads = FakeQueue(tmp_path)
+    bio.advance(ads, days(date(2026, 11, 1), 3), tmp_path / "state")
+    (request,) = ads.submitted
+    assert request == bio.build_request(days(date(2026, 11, 1), 3))
+    assert "net_ecosystem_exchange" not in json.dumps(request)
+
+
+def test_the_pending_requests_are_remembered_on_disk(tmp_path):
+    ads = FakeQueue(tmp_path)
+    state = tmp_path / "state"
+    bio.advance(ads, days(date(2026, 11, 1), 3), state)
+    pending = json.loads((state / "pending.json").read_text())
+    assert list(pending) == ["job-1"]
+    assert pending["job-1"]["days"] == ["2026-11-01", "2026-11-02", "2026-11-03"]
+
+
+def test_a_later_pass_collects_a_finished_request_and_saves_its_days(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=0)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 11, 1), 3)
+    bio.advance(ads, wanted, state)  # submits
+    result = bio.advance(ads, wanted, state)  # collects
+    assert sorted(result.saved) == wanted
+    for d in wanted:
+        fields = bio.load_saved(state / f"{d.isoformat()}.npz")
+        assert fields["gpp"].shape == (360, 720) and fields["gpp"].max() > 0
+        assert fields["reco"].min() >= 0  # the source's sign is already flipped
+    assert json.loads((state / "pending.json").read_text()) == {}
+    assert not any((state / "raw").glob("*"))  # the download is deleted once reduced
+
+
+def test_each_saved_day_has_its_own_totals(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=0)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 11, 1), 2)
+    bio.advance(ads, wanted, state)
+    bio.advance(ads, wanted, state)
+    a = bio.load_saved(state / "2026-11-01.npz")["gpp"]
+    b = bio.load_saved(state / "2026-11-02.npz")["gpp"]
+    np.testing.assert_allclose(b, 2 * a, rtol=1e-4)  # the synthetic second day is twice the first
+
+
+def test_a_request_still_in_the_queue_stays_pending_and_blocks_new_ones(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=5)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 10, 1), 30)
+    bio.advance(ads, wanted, state, max_queued=2, chunk_days=10)
+    result = bio.advance(ads, wanted, state, max_queued=2, chunk_days=10)
+    assert len(ads.submitted) == 2  # two are waiting, so no third is submitted
+    assert set(result.pending) == {"job-1", "job-2"} and result.saved == []
+
+
+def test_a_finished_request_makes_room_for_the_next_in_the_same_pass(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=0)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 10, 1), 30)
+    bio.advance(ads, wanted, state, max_queued=1, chunk_days=10)  # submits the newest 10
+    result = bio.advance(ads, wanted, state, max_queued=1, chunk_days=10)
+    assert len(result.saved) == 10 and len(ads.submitted) == 2  # collected, then submitted next
+    assert set(request_days(ads.submitted[1])) == set(days(date(2026, 10, 11), 10))
+
+
+def test_days_already_saved_or_already_requested_are_not_asked_for_again(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=5)
+    state = tmp_path / "state"
+    zeros = np.zeros((360, 720))
+    bio.save_day(state / "2026-11-03.npz", {"gpp": zeros, "reco": zeros})
+    wanted = days(date(2026, 11, 1), 5)
+    bio.advance(ads, wanted, state, max_queued=2, chunk_days=10)
+    asked = [d for r in ads.submitted for d in request_days(r)]
+    assert date(2026, 11, 3) not in asked  # saved already
+    n = len(ads.submitted)
+    bio.advance(ads, wanted, state, max_queued=2, chunk_days=10)
+    assert len(ads.submitted) == n  # what is queued is not requested again
+
+
+def test_days_in_the_store_count_as_saved(tmp_path):
+    ads = FakeQueue(tmp_path)
+    wanted = days(date(2026, 11, 1), 3)
+    have = {date(2026, 11, 1), date(2026, 11, 2), date(2026, 11, 3)}
+    result = bio.advance(ads, wanted, tmp_path / "state", have=have)
+    assert ads.submitted == [] and result.submitted == []
+
+
+def test_days_before_the_archive_starts_are_never_requested(tmp_path):
+    ads = FakeQueue(tmp_path)
+    bio.advance(ads, [date(2024, 2, 28), date(2024, 3, 1), date(2024, 3, 2)], tmp_path / "state")
+    (request,) = ads.submitted
+    assert request_days(request) == [date(2024, 3, 1), date(2024, 3, 2)]
+
+
+# ---- when things go wrong ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("outcome", ["failed", "rejected", "dismissed"])
+def test_a_failed_request_is_forgotten_and_its_days_are_requested_again(tmp_path, outcome):
+    ads = FakeQueue(tmp_path, polls_until_done=0, outcome=outcome)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 11, 1), 3)
+    bio.advance(ads, wanted, state, max_queued=1)
+    result = bio.advance(ads, wanted, state, max_queued=1)
+    assert result.saved == [] and "job-1" in result.failed
+    assert len(ads.submitted) == 2  # the same days, asked for again
+    assert request_days(ads.submitted[1]) == wanted
+
+
+def test_an_expired_result_is_forgotten_so_its_days_are_requested_again(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=0)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 11, 1), 2)
+    bio.advance(ads, wanted, state, max_queued=1)
+    ads.download_error = OSError("404: result expired")
+    result = bio.advance(ads, wanted, state, max_queued=1)
+    assert "job-1" in result.failed and "expired" in result.failed["job-1"]
+    assert len(ads.submitted) == 2
+
+
+def test_a_file_that_cannot_be_read_is_reported_and_does_not_stop_the_run(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=0)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 11, 1), 2)
+    bio.advance(ads, wanted, state, max_queued=1)
+    ads.bad_file = True
+    result = bio.advance(ads, wanted, state, max_queued=1)
+    assert "job-1" in result.failed and result.saved == []
+    assert not any((state / "raw").glob("*"))  # the bad download is not left behind
+
+
+def test_a_rejected_submission_is_reported_and_the_pass_carries_on(tmp_path):
+    ads = FakeQueue(tmp_path)
+    ads.submit_error = ValueError("400: invalid date")
+    result = bio.advance(ads, days(date(2026, 11, 1), 3), tmp_path / "state")
+    assert result.submitted == [] and any("invalid date" in m for m in result.failed.values())
+    assert json.loads((tmp_path / "state" / "pending.json").read_text()) == {}
+
+
+def test_a_crash_after_submitting_still_leaves_the_ids_on_disk(tmp_path):
+    ads = FakeQueue(tmp_path)
+    state = tmp_path / "state"
+    calls = {"n": 0}
+    real = ads.submit
+
+    def flaky(collection, request):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt  # not an Exception: the run is killed
+        return real(collection, request)
+
+    ads.submit = flaky
+    with pytest.raises(KeyboardInterrupt):
+        bio.advance(ads, days(date(2026, 10, 1), 30), state, max_queued=2, chunk_days=10)
+    assert list(json.loads((state / "pending.json").read_text())) == ["job-1"]

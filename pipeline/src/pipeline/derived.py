@@ -796,3 +796,52 @@ def human_flows(p_base, p_bldg, w_base, w_bldg, weather):
     p = np.asarray(p_base) + np.asarray(p_bldg) * weather
     work = np.asarray(w_base) + np.asarray(w_bldg) * weather
     return p, work, p - work
+
+
+# ---- the biosphere: the third engine (milestone 28) -------------------------------------
+
+# Photosynthesis stores free energy as chemical bonds, and respiration spends it again as heat
+# (Kleidon 2024, arXiv:2410.10213). The site counts it in watts: the Gibbs energy of glucose,
+# about 2 870 kJ per mole, per carbon atom fixed. The land fluxes are modelled (CAMS, IFS land
+# surface), as carbon dioxide or carbon mass per area and time, so they are first turned into
+# grams of carbon per second.
+
+E_CARBON_KJ_PER_MOL = 478.0  # kJ per mol C: glucose's Gibbs energy (about 2 870) per carbon atom
+CARBON_MOLAR_MASS = 12.011  # g mol-1
+CO2_MOLAR_MASS = 44.009  # g mol-1
+E_CARBON = E_CARBON_KJ_PER_MOL * 1000.0 / CARBON_MOLAR_MASS  # J per g C: 39.80 kJ per g C
+CO2_TO_CARBON = CARBON_MOLAR_MASS / CO2_MOLAR_MASS  # carbon mass per CO2 mass: 0.27292
+# Whether CAMS gives its fluxes as CO2 mass or carbon mass is not documented where we looked
+# (docs/DECISIONS.md, 2026-11-30): world GPP settles it, 125 Pg C a year being about 157 TW.
+BIO_MASS_BASES = ("co2", "carbon")
+# World GPP must fall in this range (TW) for a day's biosphere layers to be published. Read as
+# CO2 mass, a carbon field would be 3.67 times too large (about 576 TW), above the upper bound.
+BIO_RANGE_TW = (60.0, 300.0)
+
+
+def carbon_power(gc_per_m2_per_day):
+    """Free energy per area and time from grams of carbon fixed (or respired) per m2 per day:
+    E_C x flux, W m-2. One g C m-2 day-1 is 0.4606 W m-2."""
+    return np.asarray(gc_per_m2_per_day, dtype="float64") * E_CARBON / SECONDS_PER_DAY
+
+
+def carbon_power_from_mass_flux(kg_per_m2_per_s, basis: str = "co2"):
+    """W m-2 from a flux in kg m-2 s-1 of CO2 (`basis="co2"`, times 12.011 / 44.009 to carbon)
+    or of carbon (`basis="carbon"`). 1e-7 kg CO2 m-2 s-1 is 1.086 W m-2."""
+    if basis not in BIO_MASS_BASES:
+        raise ValueError(f"basis must be one of {BIO_MASS_BASES}, not {basis!r}")
+    kg_c = np.asarray(kg_per_m2_per_s, dtype="float64") * (CO2_TO_CARBON if basis == "co2" else 1.0)
+    return kg_c * 1000.0 * E_CARBON  # g C m-2 s-1 times J per g C
+
+
+def net_ecosystem_exchange(gpp, reco):
+    """`bio_nee` = `bio_gpp` - `bio_reco`: positive where the land stores free energy (charges the
+    chemical battery), negative where it spends more than it makes. Both inputs are positive
+    in the direction their names say (the loader's job), so nothing is negated here."""
+    return np.asarray(gpp, dtype="float64") - np.asarray(reco, dtype="float64")
+
+
+def world_power_tw(field) -> float:
+    """The area-weighted sum of a (360, 720) field in W m-2 over the Earth, in TW; NaN cells
+    (masked ocean) are left out."""
+    return float(np.nansum(np.asarray(field, dtype="float64") * _AREA_ROW[:, None]) / 1e12)

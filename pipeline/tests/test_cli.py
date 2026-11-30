@@ -151,6 +151,37 @@ def test_ocean_runs_locally_or_against_a_store_and_fails_the_run_on_a_failed_fet
     assert "::error::ocean 2026-10-01 not fetched" in capsys.readouterr().err
 
 
+def test_bio_needs_a_store_uses_the_ads_unless_rebuilding_and_fails_on_a_skipped_date(
+    monkeypatch, capsys
+):
+    from pipeline import bio
+    from pipeline.cli import main
+
+    seen = {}
+
+    def fake_run(store, out, work, client, max_dates, basis, force, log):
+        seen.update(store=store, client=client, max_dates=max_dates, basis=basis, force=force)
+        return bio.BioRun(patched=["2026-10-01"], skipped=seen.get("skip", {}))
+
+    monkeypatch.setattr(bio, "run_bio_daily", fake_run)
+    monkeypatch.setattr(bio, "client", lambda: "ads-client")
+    monkeypatch.setattr("pipeline.store.open_store", lambda url: f"store:{url}")
+    assert main(["bio"]) == 2  # no store, no job
+    assert "store" in capsys.readouterr().err.lower()
+    assert main(["bio", "--store", "s3://b"]) == 0
+    assert seen == {
+        "store": "store:s3://b", "client": "ads-client", "max_dates": bio.MAX_DATES,
+        "basis": None, "force": False,
+    }  # fmt: skip
+    assert main(["bio", "--store", "s3://b", "--max-dates", "4", "--basis", "carbon",
+                 "--force", "--rebuild"]) == 0  # fmt: skip
+    assert seen["client"] is None and seen["max_dates"] == 4 and seen["basis"] == "carbon"
+    assert seen["force"] is True
+    seen["skip"] = {"2026-10-02": "world GPP 20.0 TW is outside 60-300 TW"}
+    assert main(["bio", "--store", "s3://b"]) == 1  # a date left without the layers: red run
+    assert "::error::bio 2026-10-02" in capsys.readouterr().err
+
+
 def test_compress_store_runs_against_a_store(tmp_path, capsys):
     from pipeline.cli import main
 

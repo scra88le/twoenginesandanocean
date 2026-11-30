@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+from .layers import BIO
 from .store import Store, is_gzipped
 
 MANIFEST = "manifest.json"
@@ -157,8 +158,12 @@ def download_state(
     # The index and the monthly maps (anomalies need them); not clim/series, the chart's tiles.
     clim = [k for k in store.list("clim/") if k == "clim/clim.json" or _CLIM_MAP.fullmatch(k)]
     n_clim = _download(store, clim, out, workers)
+    # not the biosphere layers: the `bio` job builds their series, and keeps its own copy of them
     scalars = [
-        f"fields/{d}/{layer}.png" for d in manifest["dates"] for layer in manifest["built_layers"]
+        f"fields/{d}/{layer}.png"
+        for d in manifest["dates"]
+        for layer in manifest["built_layers"]
+        if layer not in BIO
     ]
     n_maps = _download(store, scalars, out, workers)
     n_dates = len(manifest["dates"])

@@ -11,7 +11,11 @@ from dataclasses import dataclass
 
 from .derived import (
     AMOC_SPLIT_M,
+    CARBON_MOLAR_MASS,
+    CO2_MOLAR_MASS,
     COOLING_BASE_K,
+    E_CARBON,
+    E_CARBON_KJ_PER_MOL,
     H_LIFT_M,
     HEATING_BASE_K,
     MIN_SURFACE_SOLAR,
@@ -54,6 +58,24 @@ _HUMAN_CAVEATS = (
     "national totals are right, the placement within a country follows EDGAR's emission "
     "maps. Traditional biomass (about 1.3 TW, mostly cooking fuel) is not in the statistics "
     "and not counted. Daily changes come from a simple temperature model of buildings only."
+)
+
+_BIO_SOURCE = (
+    "CAMS global greenhouse gas forecasts (Copernicus Atmosphere Monitoring Service / ECMWF, via "
+    "the Atmosphere Data Store; CC BY 4.0): the 00 UTC forecast of each UTC day, the accumulated "
+    "flux at step 24 h minus step 0, divided by 86 400 s. Modelled by the IFS land-surface "
+    "scheme (CTESSEL), not observed. Regridded from 0.1° to 0.5° by area-weighted averages."
+)
+_BIO_ENERGY = (
+    f"× E_C, the free energy per carbon atom: {E_CARBON_KJ_PER_MOL:.0f} kJ per mol C "
+    f"({E_CARBON / 1000:.2f} kJ per g C), a sixth of the Gibbs energy of glucose "
+    f"(about 2 870 kJ per mol). The fluxes are CO₂ mass, so × {CARBON_MOLAR_MASS} / "
+    f"{CO2_MOLAR_MASS} first. One g C m⁻² day⁻¹ is 0.46 W m⁻²."
+)
+_BIO_MASK = "Ocean and sea ice: the layer is land only (ERA5's land-sea mask)."
+_BIO_NO_ANOMALY = (
+    "No anomaly and no Climate mode yet: the CAMS record starts in March 2024, far short of a "
+    "1991–2020 normal."
 )
 
 _SUM = f"{_DAILY}: daily sum of hourly accumulations, divided by 86 400 s"
@@ -407,6 +429,75 @@ _TEXT: dict[str, dict[str, str | None]] = {
             "Dates built before longwave was added to the daily fetch have no value."
         ),
     ),
+    "bio_gpp": dict(
+        summary="Power of life on land: sunlight stored as chemical free energy by plants.",
+        source=_BIO_SOURCE + " Variable: aco2gpp, accumulated gross primary production.",
+        formula=f"GPP (g C m⁻² s⁻¹) {_BIO_ENERGY}",
+        sign=(
+            "Positive: free energy stored by photosynthesis. The source gives it positive "
+            "downward (into the plants); it is read once, in the loader, so that every "
+            "biosphere layer is positive in the direction its title names."
+        ),
+        meaning=(
+            "In Kleidon's view the biosphere is a third engine: it turns low-entropy sunlight "
+            "into chemical free energy (the CH₂O + O₂ disequilibrium), and respiration spends "
+            "it again as heat. World gross primary production is about 125 Pg C a year, roughly "
+            "160 TW, several times humanity's primary power. Plants can only photosynthesise as "
+            "fast as gas passes through their stomata, and that is tied to evaporation, which "
+            "the maximum power of convection in Engine one limits."
+        ),
+        caveats=(
+            "A model, not a measurement: CAMS's land fluxes come from the IFS land-surface scheme "
+            "run with a bias correction against atmospheric CO₂, forced by the day's forecast "
+            "weather. The published production and respiration are not themselves "
+            "bias-corrected. Crops, forests and deserts are only as good as the model's land "
+            "cover. Marine production is not included."
+        ),
+        mask=_BIO_MASK,
+    ),
+    "bio_reco": dict(
+        summary="Free energy the land's life uses up again as respiration, released as heat.",
+        source=_BIO_SOURCE + " Variable: aco2rec, accumulated ecosystem respiration.",
+        formula=f"Reco (g C m⁻² s⁻¹) {_BIO_ENERGY}",
+        sign=(
+            "Positive: free energy spent by respiration (plants, soil microbes, animals). The "
+            "source gives it negative, because the flux leaves the surface for the air (positive "
+            "downward); it is flipped once, in the loader."
+        ),
+        meaning=(
+            "Respiration is where the third engine's output goes: the free energy stored by "
+            "photosynthesis is used up again, mostly within a year, and leaves as heat. Over a "
+            "year the land is close to balance, so respiration is close to production, but "
+            "not on any single day."
+        ),
+        caveats=(
+            "Modelled, as for production. Ecosystem respiration here is plants plus soil, and "
+            "does not include fire or human use of biomass."
+        ),
+        mask=_BIO_MASK,
+    ),
+    "bio_nee": dict(
+        summary="Charging the chemical battery: production minus respiration on land.",
+        source=_BIO_SOURCE + " Variables: aco2gpp and aco2rec.",
+        formula="bio_nee = bio_gpp − bio_reco, in W m⁻² (so the energy factor cancels from the sign)",
+        sign=(
+            "Positive: the land stores more free energy than it spends (it takes carbon from "
+            "the air). Negative: it spends more than it makes (it releases carbon)."
+        ),
+        meaning=(
+            "The land's counterpart of the ocean's net heat into the surface: the ocean is the "
+            "heat battery, the biosphere a chemical one. It charges in the growing season and "
+            "discharges in the dormant one, and over a year the two nearly cancel."
+        ),
+        caveats=(
+            "This is the difference of the published production and respiration. It is not "
+            "CAMS's own net ecosystem exchange (aco2nee), which carries a bias correction: "
+            "on 2026-11-20 the two disagreed cell by cell by about 60 % of the net exchange, "
+            "though both said the land was a net source that day. A small difference of two "
+            "large numbers, so read patterns and sign rather than the last watt."
+        ),
+        mask=_BIO_MASK,
+    ),
     "human_q": dict(
         summary="Free energy humanity takes from the Earth's engines, per area.",
         source=_HUMAN_SOURCE,
@@ -514,9 +605,12 @@ _ANOM_HUMAN = (
 _NONLINEAR = ("t_emit", "carnot", "g_max", "j_ratio", "evap_frac")
 _VECTOR_IDS = ("wind10", "wind100", "jet250", "flux_e")
 _HUMAN_IDS = ("human_q", "human_work", "human_heat", "human_ratio")
+_BIO_IDS = ("bio_gpp", "bio_reco", "bio_nee")
 
 
 def _anomaly_text(lid: str) -> str:
+    if lid in _BIO_IDS:
+        return _BIO_NO_ANOMALY
     if lid in _HUMAN_IDS:
         return _ANOM_HUMAN
     if lid in _VECTOR_IDS:
