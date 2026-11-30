@@ -20,8 +20,14 @@ ACCUMULATED = {
     "reco": "accumulated_carbon_dioxide_ecosystem_respiration",
 }
 # Asked for by the probe only: ECMWF documents NEE as GPP + Reco in the source's own signs, so
-# its sign and size show which way the other two are signed.
-PROBE_EXTRA = ("accumulated_carbon_dioxide_net_ecosystem_exchange",)
+# its sign and size show which way the other two are signed, and whether it is really their sum.
+PROBE_EXTRA = (
+    "accumulated_carbon_dioxide_net_ecosystem_exchange",
+    # CAMS adjusts its land fluxes against atmospheric CO2 (the biogenic flux adjustment
+    # system); this is the coefficient, asked for to test whether it explains why NEE is not
+    # GPP + Reco (docs/DECISIONS.md, 2026-11-30)
+    "gpp_coefficient_from_biogenic_flux_adjustment_system",
+)
 RUN_TIME = "00:00"  # UTC; the day's forecast is the 00 UTC run
 STEPS_H = ("0", "24")
 

@@ -386,6 +386,52 @@ def _earth_area() -> float:
     return 4 * np.pi * EARTH_RADIUS**2
 
 
+def _balance_lines(totals: dict[str, Any], coefficient: Any = None) -> list[str]:
+    """Is NEE the sum of GPP and respiration? Compares the day totals cell by cell (area
+    weighted, over cells with any production or respiration) with candidate formulas, as the
+    rms residual relative to the rms of NEE, so the formula the data follow shows as the
+    smallest. With the adjustment coefficient c, tests whether it explains the difference."""
+    names = {k: next((n for n in totals if k in n.lower()), None) for k in ("gpp", "rec", "nee")}
+    if None in names.values():
+        return []
+    gpp, reco, nee = (totals[names[k]].transpose("latitude", ...) for k in ("gpp", "rec", "nee"))
+    w = np.cos(np.radians(gpp["latitude"].values))[:, None] * np.ones(gpp.shape)
+    g, r, n = (np.asarray(x.values, dtype="float64") for x in (gpp, reco, nee))
+    c = None
+    if coefficient is not None:
+        coefficient = coefficient.transpose("latitude", ...)
+        c = np.asarray(coefficient.values, dtype="float64")
+        if c.shape != g.shape:
+            c = None
+    cells = np.isfinite(g) & np.isfinite(r) & np.isfinite(n) & ((abs(g) + abs(r)) > 0)
+    if not cells.any():
+        return ["- balance check: no cells with production or respiration"]
+    w = np.where(cells, w, 0.0)
+
+    def rel(model: np.ndarray) -> float:
+        resid = np.where(cells, n - model, 0.0)
+        return float(np.sqrt(np.sum(w * resid**2) / np.sum(w * np.where(cells, n, 0.0) ** 2)))
+
+    gc = np.where(cells, g, 0.0)
+    k = float(np.sum(w * gc * np.where(cells, n - r, 0.0)) / np.sum(w * gc**2))
+    candidates = {"GPP + Reco": g + r, "Reco + k x GPP, k fitted": r + k * g}
+    lines = [f"- fitted k = {k:.3f}"]
+    if c is not None:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            candidates["Reco + c x GPP"] = r + c * g
+            candidates["c x (GPP + Reco)"] = c * (g + r)
+            candidates["Reco + GPP / c"] = r + np.where(c != 0, g / c, 0.0)
+        used = cells & (g > 0) & np.isfinite(c)
+        if used.any():
+            mean = np.sum(np.where(used, c * g, 0.0) * w) / np.sum(np.where(used, g, 0.0) * w)
+            lines.append(
+                f"- adjustment coefficient c over producing cells: min {c[used].min():.3f},"
+                f" mean (weighted by GPP) {mean:.3f}, max {c[used].max():.3f}"
+            )
+    lines += [f"- NEE = {label}: relative residual {rel(m):.4f}" for label, m in candidates.items()]
+    return lines
+
+
 def describe_cams_file(path: Path) -> list[str]:
     """What a CAMS download contains: dimensions and coordinates, each variable's attributes,
     its global mean at each step, and, for the step 24 minus step 0 difference, what it comes to
@@ -405,6 +451,8 @@ def describe_cams_file(path: Path) -> list[str]:
                 names = [n for n in zf.namelist() if n.endswith(".nc") and "/" not in n]
                 paths = [Path(zf.extract(n, tmp)) for n in names]
         lines: list[str] = []
+        totals: dict[str, Any] = {}  # variable -> its day total (step 24 minus step 0), 2-D
+        coefficient: Any = None  # the adjustment coefficient, 2-D
         for p in paths:
             head = p.read_bytes()[:8]
             lines.append(f"- file `{p.name}` starts with {head!r}")
@@ -426,6 +474,12 @@ def describe_cams_file(path: Path) -> list[str]:
                     da = da.squeeze(drop=True)
                     extra = [d for d in da.dims if not str(d).startswith(("lat", "lon"))]
                     head = f"- `{name}` {attrs}, dims {tuple(da.dims)}"
+                    text = f"{name} {attrs.get('long_name', '')}".lower()
+                    if "coef" in text:
+                        coefficient = da.isel({d: -1 for d in extra}).load()
+                    elif len(extra) == 1 and da.sizes[extra[0]] >= 2:
+                        last, first = da.isel({extra[0]: -1}), da.isel({extra[0]: 0})
+                        totals[str(name)] = (last - first).load()
                     if len(extra) != 1 or da.sizes[extra[0]] < 2:
                         mean = _area_mean(da.isel({d: 0 for d in extra}))
                         lines.append(f"{head}: global mean {mean:.6g}")
@@ -447,6 +501,7 @@ def describe_cams_file(path: Path) -> list[str]:
                         f"{rate:.4g} per second ({sign}) = {tw['carbon']:.1f} TW (if carbon mass),"
                         f" {tw['co2']:.1f} TW (if CO2 mass)"
                     )
+        lines.extend(_balance_lines(totals, coefficient))
         return lines
 
 

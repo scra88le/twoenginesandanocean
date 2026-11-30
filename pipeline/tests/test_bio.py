@@ -50,7 +50,10 @@ def test_the_accumulated_variables_are_the_catalogues_long_names():
     assert set(bio.ACCUMULATED) == {"gpp", "reco"}
     assert bio.ACCUMULATED["gpp"] == "accumulated_carbon_dioxide_gross_primary_production"
     assert bio.ACCUMULATED["reco"] == "accumulated_carbon_dioxide_ecosystem_respiration"
-    assert bio.PROBE_EXTRA == ("accumulated_carbon_dioxide_net_ecosystem_exchange",)
+    assert bio.PROBE_EXTRA == (
+        "accumulated_carbon_dioxide_net_ecosystem_exchange",
+        "gpp_coefficient_from_biogenic_flux_adjustment_system",
+    )
 
 
 # ---- the probe --------------------------------------------------------------------------
@@ -176,12 +179,12 @@ def test_the_probe_shows_the_sign_of_the_source_field(tmp_path):
     assert "negative" in text  # a downward-positive or uptake-negative convention shows up
 
 
-def test_the_probe_asks_for_one_forecast_day_and_the_three_accumulations(tmp_path):
+def test_the_probe_asks_for_one_forecast_day_and_the_four_variables(tmp_path):
     ads = FakeAds(_cams_file(tmp_path / "cams.nc"))
     _probe(ads, tmp_path)
     (_, collection, request), = [c for c in ads.calls if isinstance(c, tuple)]
     assert collection == "cams-global-greenhouse-gas-forecasts"
-    assert len(request["variable"]) == 3
+    assert len(request["variable"]) == 4  # GPP, Reco, NEE and the adjustment coefficient
     first, last = request["date"][0].split("/")
     assert first == last  # one forecast day
     assert request["leadtime_hour"] == ["0", "24"]
@@ -276,3 +279,89 @@ def test_the_form_is_described_by_widget_name_type_and_values():
 
 def test_a_form_of_an_unexpected_shape_is_reported_not_raised():
     assert "no widgets" in "\n".join(sources.describe_form({"unexpected": 1}))
+
+
+# ---- is NEE what you get from GPP and respiration? -------------------------------------
+
+
+def _balance_file(path, nee_of, coefficient=True, seed=0):
+    """GPP positive, respiration negative (the ADS's downward-positive signs), a coefficient field
+    and a NEE built by `nee_of(gpp, reco, coef)`, as day totals at steps 0 and 24 h."""
+    rng = np.random.default_rng(seed)
+    lat, lon = np.linspace(90, -90, 37), np.arange(0, 360, 10.0)
+    land = rng.random((37, 36)) > 0.6
+    gpp = np.where(land, rng.uniform(0.5e-3, 3e-3, (37, 36)), 0.0)
+    reco = np.where(land, -rng.uniform(0.5e-3, 3e-3, (37, 36)), 0.0)
+    coef = np.where(land, rng.uniform(0.8, 1.4, (37, 36)), 0.0)
+    nee = np.where(land, nee_of(gpp, reco, coef), 0.0)
+    steps = np.array([0, 24], dtype="timedelta64[h]").astype("timedelta64[ns]")
+
+    def acc(x, long_name, short):
+        return (
+            ("forecast_period", "latitude", "longitude"),
+            np.stack([np.zeros_like(x), x]).astype("float32"),
+            {"units": "kg m**-2", "long_name": long_name, "GRIB_shortName": short},
+        )
+
+    data = {
+        "aco2gpp": acc(gpp, "Accumulated Carbon Dioxide Gross Primary Production", "aco2gpp"),
+        "aco2rec": acc(reco, "Accumulated Carbon Dioxide Ecosystem Respiration", "aco2rec"),
+        "aco2nee": acc(nee, "Accumulated Carbon Dioxide Net Ecosystem Exchange", "aco2nee"),
+    }
+    if coefficient:
+        data["gpp_coef"] = (
+            ("latitude", "longitude"),
+            coef.astype("float32"),
+            {"units": "1", "long_name": "GPP coefficient from Biogenic Flux Adjustment System"},
+        )
+    xr.Dataset(
+        data, coords={"forecast_period": steps, "latitude": lat, "longitude": lon}
+    ).to_netcdf(path)
+    return path
+
+
+def _residuals(text):
+    """{formula: relative residual} from the report's balance lines."""
+    import re
+
+    return {
+        m.group(1).strip(): float(m.group(2))
+        for m in re.finditer(r"- NEE = (.+?): relative residual ([\d.]+)", text)
+    }
+
+
+def test_the_balance_check_finds_nee_equal_to_gpp_plus_respiration(tmp_path):
+    path = _balance_file(tmp_path / "a.nc", lambda g, r, c: g + r)
+    r = _residuals("\n".join(sources.describe_cams_file(path)))
+    assert r["GPP + Reco"] < 1e-4
+    assert r["Reco + c x GPP"] > 0.1  # the coefficient does not explain it
+
+
+def test_the_balance_check_finds_a_nee_that_uses_the_adjustment_coefficient(tmp_path):
+    path = _balance_file(tmp_path / "a.nc", lambda g, r, c: r + c * g)
+    text = "\n".join(sources.describe_cams_file(path))
+    r = _residuals(text)
+    assert r["Reco + c x GPP"] < 1e-4
+    assert r["GPP + Reco"] > 0.05
+    assert min(r, key=r.get) in ("Reco + c x GPP", "Reco + k x GPP, k fitted")
+
+
+def test_the_balance_check_fits_a_single_scale_factor_when_there_is_no_coefficient(tmp_path):
+    path = _balance_file(tmp_path / "a.nc", lambda g, r, c: r + 1.16 * g, coefficient=False)
+    text = "\n".join(sources.describe_cams_file(path))
+    assert "Reco + c x GPP" not in text  # no coefficient field to test
+    assert _residuals(text)["Reco + k x GPP, k fitted"] < 1e-4
+    assert "k = 1.16" in text
+
+
+def test_the_balance_check_reports_the_coefficients_range(tmp_path):
+    path = _balance_file(tmp_path / "a.nc", lambda g, r, c: r + c * g)
+    text = "\n".join(sources.describe_cams_file(path))
+    line = next(x for x in text.splitlines() if x.startswith("- adjustment coefficient"))
+    assert all(word in line for word in ("min", "mean", "max"))
+
+
+def test_a_file_without_the_three_fluxes_skips_the_balance_check(tmp_path):
+    path = _cams_file(tmp_path / "cams.nc", names=("aco2gpp",))
+    text = "\n".join(sources.describe_cams_file(path))
+    assert "relative residual" not in text and "`aco2gpp`" in text
