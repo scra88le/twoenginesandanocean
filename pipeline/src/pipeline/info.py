@@ -72,7 +72,7 @@ _BIO_ENERGY = (
     f"(about 2 870 kJ per mol). The fluxes are CO₂ mass, so × {CARBON_MOLAR_MASS} / "
     f"{CO2_MOLAR_MASS} first. One g C m⁻² day⁻¹ is 0.46 W m⁻²."
 )
-_BIO_MASK = "Grey: ocean and sea ice. The layer is land only (ERA5's land-sea mask)."
+_BIO_MASK = "Ocean and sea ice: the layer is land only (ERA5's land-sea mask)."
 _BIO_NO_ANOMALY = (
     "No anomaly and no Climate mode yet: the CAMS record starts in March 2024, far short of a "
     "1991–2020 normal."

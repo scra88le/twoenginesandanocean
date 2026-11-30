@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 
 from .encode import NODATA, SHAPE, png_to_ints
-from .layers import EXTRAS, LATE_POINT_GENERATIONS, LATE_POINT_LAYERS, LAYERS
+from .layers import BIO, EXTRAS, LATE_POINT_GENERATIONS, LATE_POINT_LAYERS, LAYERS
 
 TILE = 20
 NTY, NTX = SHAPE[0] // TILE, SHAPE[1] // TILE  # 18 x 36 = 648 tiles
@@ -182,6 +182,10 @@ def build_series(out: Path, layers: list[str] | None = None) -> int:
     """Rebuild the series of every built layer (or of `layers`) from the published PNGs.
     Returns files written.
 
+    Without `layers`, the biosphere layers are left out: the `bio` job builds their series
+    itself (the ERA5 build does not even download their maps, which would blank them out), and
+    writing them from both jobs would double their 1 944 chunk writes a day.
+
     Each file is replaced atomically, so a reader sees either the old or the new series.
     """
     path = out / "manifest.json"
@@ -190,7 +194,8 @@ def build_series(out: Path, layers: list[str] | None = None) -> int:
     manifest = json.loads(path.read_text())
     dates: list[str] = manifest["dates"]
     written = 0
-    for layer in layers if layers is not None else manifest["built_layers"]:
+    default = [lid for lid in manifest["built_layers"] if lid not in BIO]
+    for layer in layers if layers is not None else default:
         stack = np.full((len(dates), *SHAPE), NODATA, dtype="<u2")
         for k, d in enumerate(dates):
             png = out / "fields" / d / f"{layer}.png"

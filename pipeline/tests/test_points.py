@@ -214,3 +214,26 @@ def test_every_published_point_layout_is_a_prefix_of_the_next():
     for older, newer in zip(POINT_LAYOUTS, POINT_LAYOUTS[1:], strict=False):
         assert newer[: len(older)] == older
     assert POINT_LAYOUTS[-1] == POINT_FIELDS
+
+
+def test_the_default_series_rebuild_leaves_the_biosphere_layers_to_their_own_job(tmp_path):
+    import json
+
+    from pipeline.encode import scalar_png
+    from pipeline.layers import BIO
+    from pipeline.points import build_series
+
+    dates = ["2026-11-01", "2026-11-02"]
+    for d in dates:
+        (tmp_path / "fields" / d).mkdir(parents=True)
+        for lid in ("olr", *BIO):
+            (tmp_path / "fields" / d / f"{lid}.png").write_bytes(scalar_png(RAMP))
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"dates": dates, "built_layers": ["olr", *BIO]})
+    )
+    # The bio job rebuilds its own series (and the ERA5 build does not download its maps), so
+    # the daily ERA5 build must not write them a second time or blank them out.
+    assert build_series(tmp_path) == 648
+    assert (tmp_path / "series" / "olr").is_dir()
+    assert not any((tmp_path / "series" / lid).exists() for lid in BIO)
+    assert build_series(tmp_path, layers=list(BIO)) == 3 * 648  # asked for by name: built

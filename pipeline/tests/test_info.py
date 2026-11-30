@@ -88,3 +88,10 @@ def test_the_energy_per_carbon_is_quoted_from_derived():
 
 def test_the_net_exchange_says_it_is_not_cams_own_nee():
     assert "aco2nee" in INFO["bio_nee"].caveats and "bias correction" in INFO["bio_nee"].caveats
+
+
+def test_a_mask_text_starts_with_the_reason_because_the_legend_says_grey_before_it():
+    # web/src/legend.ts shows `Grey: <text up to the first colon or full stop>`
+    for lid, info in INFO.items():
+        if info.mask:
+            assert not info.mask.lower().startswith("grey"), lid
