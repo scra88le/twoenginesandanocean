@@ -1,4 +1,4 @@
-"""Command-line entry point: fetch, build, backfill, climatology, daily, ocean, human-static,
+"""Command-line entry point: fetch, build, backfill, climatology, daily, ocean, bio, human-static,
 human, upload."""
 
 import argparse
@@ -69,6 +69,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ocean.add_argument("--out", type=Path, default=Path("out"))
     ocean.add_argument("--work", type=Path, default=Path("work"))
+
+    bio_p = sub.add_parser(
+        "bio",
+        help="the daily job's land-biosphere step: CAMS gross primary production and "
+        "respiration for the published dates (needs ADSAPI_URL and ADSAPI_KEY)",
+    )
+    bio_p.add_argument(
+        "--store", default=store_default, help="state from and publish to this store"
+    )
+    bio_p.add_argument(
+        "--max-dates", type=int, default=None, help="dates to patch in this run (default 15)"
+    )
+    bio_p.add_argument(
+        "--basis",
+        choices=("co2", "carbon"),
+        default=None,
+        help="CO2 mass or carbon mass (default: BIO_MASS_BASIS in the environment, else co2)",
+    )
+    bio_p.add_argument(
+        "--force", action="store_true", help="rebuild dates that already have the layers"
+    )
+    bio_p.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="no ADS: build from the days already saved in the store (after changing --basis)",
+    )
+    bio_p.add_argument("--out", type=Path, default=Path("out"))
+    bio_p.add_argument("--work", type=Path, default=Path("work"))
 
     upload = sub.add_parser("upload", help="publish a local data root to a store")
     upload.add_argument(
@@ -250,6 +278,29 @@ def _ocean(args: argparse.Namespace) -> int:
     for day, problem in result.failed.items():
         print(f"::error::ocean {day} not fetched: {problem}", file=sys.stderr)
     return 1 if result.failed else 0
+
+
+def _bio(args: argparse.Namespace) -> int:
+    from . import bio
+    from .store import open_store
+
+    if not args.store:
+        print("bio needs a store: pass --store or set STORE_URL", file=sys.stderr)
+        return 2
+    log = lambda msg: print(msg, flush=True)  # noqa: E731
+    run = bio.run_bio_daily(
+        open_store(args.store), args.out, args.work,
+        None if args.rebuild else bio.client(),
+        args.max_dates if args.max_dates is not None else bio.MAX_DATES,
+        args.basis, args.force, log,
+    )  # fmt: skip
+    print(f"bio: patched {len(run.patched)} dates, skipped {len(run.skipped)}")
+    for day, why in run.skipped.items():
+        print(f"::error::bio {day} left without biosphere layers: {why}", file=sys.stderr)
+    failed = run.fetch.failed if run.fetch else {}
+    for key, why in failed.items():
+        print(f"::error::bio request {key}: {why}", file=sys.stderr)
+    return 1 if run.skipped or failed else 0
 
 
 def _upload(args: argparse.Namespace) -> int:
@@ -461,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
         return _check_sources(args)
     if args.command == "ocean":
         return _ocean(args)
+    if args.command == "bio":
+        return _bio(args)
     if args.command == "climatology":
         return _climatology(args)
     if args.command == "human-static":

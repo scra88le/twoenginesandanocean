@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
@@ -462,3 +463,214 @@ def advance(
     _save_pending(state, pending)
     result.pending = {rid: job["days"] for rid, job in pending.items()}
     return result
+
+
+# ---- adding the layers to published dates ------------------------------------------------
+
+STATE_PREFIX = "state/bio/"  # saved 0.5 degree days and pending.json (pipeline-only)
+MAX_DATES = 15  # dates patched per run: each rewrites its 648 point chunks
+
+
+def _put(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _prepare(out: Path, work: Path, day: str, basis: str | None) -> BioDay:
+    """The day's layers from its saved fluxes and the published land-sea mask (g_max.png);
+    `BioValidationError` if the day fails its checks."""
+    g_max = out / "fields" / day / "g_max.png"
+    if not g_max.is_file():
+        raise BioValidationError("no g_max.png (the land-sea mask) for the date")
+    saved = work / "bio" / f"{day}.npz"
+    return day_layers(load_saved(saved), ocean_mask_from_png(g_max.read_bytes()), basis)
+
+
+def apply_to_out(
+    out: Path,
+    work: Path,
+    dates: list[str],
+    basis: str | None = None,
+    log: Callable[[str], None] = print,
+) -> tuple[list[str], dict[str, str], dict[str, dict]]:
+    """Add the biosphere layers to the published dates `dates` in a data root: each gets
+    `fields/{date}/bio_*.png` and its point chunks the three fields (upgraded to the current
+    layout). Then the biosphere series, from every date's PNG, and the manifest, last.
+    A date whose day fails a check is left as it was. Returns (patched, skipped with the
+    reason, stats per patched date). Needs `work/bio/{date}.npz`, `fields/{date}/g_max.png`
+    and `points/{date}/` for each date."""
+    from .encode import scalar_png
+    from .points import build_series, patch_point_fields
+    from .publish import refresh_manifest
+
+    patched: list[str] = []
+    skipped: dict[str, str] = {}
+    stats: dict[str, dict] = {}
+    for day in dates:
+        points = out / "points" / day
+        if not points.is_dir():
+            skipped[day] = "no point chunks for the date"
+            log(f"::warning::bio {day}: {skipped[day]}")
+            continue
+        try:
+            built = _prepare(out, work, day, basis)
+        except BioValidationError as e:
+            skipped[day] = str(e)
+            log(f"::warning::bio {day}: left without biosphere layers: {e}")
+            continue
+        for lid, codes in built.codes.items():
+            _put(out / "fields" / day / f"{lid}.png", scalar_png(codes))
+        patch_point_fields(points, built.codes)
+        patched.append(day)
+        stats[day] = built.stats
+        s = built.stats
+        log(
+            f"bio {day}: world GPP {s['world_gpp_tw']:.1f} TW, respiration "
+            f"{s['world_reco_tw']:.1f} TW, net {s['world_nee_tw']:+.1f} TW; "
+            f"{100 * (s['negative_nee_share'] or 0):.0f} % of land cells release more than they "
+            f"store; clipped {sum(s[lid]['clipped'] for lid in BIO_LAYERS)} values; "
+            f"largest values gpp {s['bio_gpp']['max']:.1f}, reco {s['bio_reco']['max']:.1f}, "
+            f"nee {s['bio_nee']['min']:.1f} to {s['bio_nee']['max']:.1f} W m-2"
+        )
+    if patched:
+        build_series(out, layers=list(BIO_LAYERS))
+        refresh_manifest(out, add_layers=list(BIO_LAYERS))  # last: the front end reads it first
+    return patched, skipped, stats
+
+
+@dataclass
+class BioRun:
+    fetch: FetchResult | None = None
+    patched: list[str] = field(default_factory=list)
+    skipped: dict[str, str] = field(default_factory=dict)
+    stats: dict[str, dict] = field(default_factory=dict)
+    measured: dict = field(default_factory=dict)
+    uploaded: object | None = None
+
+
+def _measure(out: Path, patched: list[str]) -> dict:
+    """What the run wrote, for the storage and write budget (docs/DECISIONS.md)."""
+    pngs = [out / "fields" / d / f"{lid}.png" for d in patched for lid in BIO_LAYERS]
+    series = [p for lid in BIO_LAYERS for p in (out / "series" / lid).glob("*.bin")]
+    sizes = [p.stat().st_size for p in pngs if p.is_file()]
+    return {
+        "png_files": len(sizes),
+        "png_total_bytes": sum(sizes),
+        "png_largest_bytes": max(sizes, default=0),
+        "series_files": len(series),
+        "series_bytes": sum(p.stat().st_size for p in series),
+        "points_patched": len(patched) * 648,
+    }
+
+
+def run_bio_daily(
+    store,
+    out: Path,
+    work: Path,
+    client,
+    max_dates: int = MAX_DATES,
+    basis: str | None = None,
+    force: bool = False,
+    log: Callable[[str], None] = lambda _m: None,
+) -> BioRun:
+    """The daily job's biosphere step, on a runner that is gone afterwards.
+
+    1. Check the ADS key (nothing changes if it is bad). `client=None` skips the ADS: the layers
+       are rebuilt from the days already saved in the store.
+    2. Bring back the manifest and `state/bio/pending.json`; advance the ADS requests one step
+       (`advance`): collect what finished, submit more. New saved days go to the store, then
+       pending.json, before anything is patched, so a later failure loses no download.
+    3. Pick up to `max_dates` published dates, newest first, that have a saved day and no
+       biosphere layers yet (all with `force`), checking each day first so a date that fails its
+       checks costs one small download, not its 648 point chunks.
+    4. Download what the patch reads (those dates' point chunks, every existing biosphere PNG
+       for the series, `clim/clim.json` for the manifest), patch, and upload, manifest last.
+    5. Delete saved days older than the window.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .deploy import MANIFEST, upload
+
+    if client is not None:
+        client.check_authentication()
+    run = BioRun()
+    if not store.get(MANIFEST, out / MANIFEST):
+        log("bio: the store has no manifest yet: nothing to do")
+        return run
+    manifest = json.loads((out / MANIFEST).read_text())
+    dates: list[str] = manifest.get("dates", [])
+    if not dates:
+        return run
+    state = work / "bio"
+    state.mkdir(parents=True, exist_ok=True)
+    store.get(STATE_PREFIX + "pending.json", state / "pending.json")
+    stored = {
+        k.removeprefix(STATE_PREFIX): v for k, v in store.list(STATE_PREFIX).items()
+        if k.endswith(".npz")
+    }  # fmt: skip
+    have = {date.fromisoformat(n.removesuffix(".npz")) for n in stored}
+
+    if client is not None:
+        run.fetch = advance(client, [date.fromisoformat(d) for d in dates], state, log, have=have)
+        for day in run.fetch.saved:  # the days first, then the requests that produced them
+            store.put(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
+        if (state / "pending.json").is_file():
+            store.put(STATE_PREFIX + "pending.json", state / "pending.json")
+        have |= set(run.fetch.saved)
+        log(
+            f"bio: {len(run.fetch.saved)} days collected, {len(run.fetch.submitted)} requests "
+            f"submitted, {len(run.fetch.pending)} waiting at the ADS"
+        )
+
+    published = store.list("fields/")
+    candidates = [
+        d for d in sorted(dates, reverse=True)
+        if date.fromisoformat(d) in have
+        and (force or not all(f"fields/{d}/{lid}.png" in published for lid in BIO_LAYERS))
+    ]  # fmt: skip
+    todo: list[str] = []
+    for day in candidates:
+        if len(todo) >= max_dates:
+            break
+        if not (state / f"{day}.npz").is_file():
+            store.get(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
+        mask_key = f"fields/{day}/g_max.png"
+        if mask_key not in published:
+            run.skipped[day] = "no g_max.png (the land-sea mask) for the date"
+            log(f"::warning::bio {day}: {run.skipped[day]}")
+            continue
+        store.get(mask_key, out / mask_key)
+        try:
+            _prepare(out, work, day, basis)
+        except BioValidationError as e:
+            run.skipped[day] = str(e)
+            log(f"::warning::bio {day}: left without biosphere layers: {e}")
+            continue
+        todo.append(day)
+
+    if todo:
+        keys = [k for d in todo for k in store.list(f"points/{d}/")]
+        keys += [k for k in published if re.fullmatch(r"fields/[\d-]+/bio_\w+\.png", k)]
+        keys += ["clim/clim.json"]
+        with ThreadPoolExecutor(16) as pool:
+            got = sum(pool.map(lambda k: store.get(k, out / k), keys))
+        log(f"bio: downloaded {got} of {len(keys)} files for {len(todo)} dates")
+        patched, skipped, stats = apply_to_out(out, work, todo, basis, log)
+        run.patched, run.stats = patched, stats
+        run.skipped.update(skipped)
+        run.measured = _measure(out, patched)
+        if patched:
+            run.uploaded = upload(store, out, log)
+            log(f"bio: wrote {run.measured}; {run.uploaded}")
+
+    oldest = date.fromisoformat(min(dates))
+    expired = [
+        STATE_PREFIX + name for name in stored
+        if date.fromisoformat(name.removesuffix(".npz")) < oldest
+    ]  # fmt: skip
+    if expired:
+        store.delete(expired)
+        log(f"bio: {len(expired)} saved days older than the window deleted")
+    return run

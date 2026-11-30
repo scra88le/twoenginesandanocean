@@ -1,0 +1,355 @@
+"""The biosphere job: add `bio_*` to the dates that are already published (milestone 28).
+
+It runs on a runner that is gone afterwards, so everything comes from the object store and goes
+back to it, as for the human layers and the ocean overlay. These tests use a real `LocalStore`
+bucket holding a published-style data root, and a fake ADS with a queue.
+"""
+
+import json
+from datetime import date
+
+import numpy as np
+import pytest
+from test_bio_fetch import FakeQueue
+
+from pipeline import bio, deploy, derived
+from pipeline import points as pts
+from pipeline.encode import MASKED, NODATA, png_to_ints, quantise, scalar_png
+from pipeline.layers import BIO, LAYERS
+from pipeline.store import LocalStore
+
+LAT = 89.75 - 0.5 * np.arange(360)
+LON = -179.75 + 0.5 * np.arange(720)
+LAT2, LON2 = np.meshgrid(LAT, LON, indexing="ij")
+LAND = (np.sin(np.deg2rad(LON2) * 2) + np.cos(np.deg2rad(LAT2) * 3) > 0.9) & (np.abs(LAT2) < 70)
+OCEAN = ~LAND
+DATES = ["2026-11-01", "2026-11-02", "2026-11-03"]
+CLIM = {"period": "1991-2020", "layers": ["olr"], "human": {"label": "2024 energy use"}}
+RADIATIVE = {"2026-11-01": {"asr": 242.0, "t_r": 255.7}}
+OCEAN_BLOCK = {"dates": {"2026-11-01": {"daily": {"psi_max_sv": 15.0}}}}
+
+
+def scale_for(tw: float) -> float:
+    """The `cams_file(scale=)` that gives day 1 a world GPP of `tw` TW over the land mask."""
+    from _cams import field
+
+    lat = np.arange(90, -90 - 1e-9, -0.5)
+    lon = np.arange(0, 360, 0.5)
+    rate = bio.regrid_half_degree(field(lat, lon, "gpp"), lat, lon)
+    w = derived.carbon_power_from_mass_flux(rate, "co2")
+    return tw / derived.world_power_tw(np.where(OCEAN, np.nan, w))
+
+
+def make_published(root, dates=DATES, with_g_max=True, layout=1) -> LocalStore:
+    """A bucket as the daily build leaves it: no biosphere layers, point chunks in an older
+    layout (`POINT_LAYOUTS[layout]`), a manifest with clim, radiative and ocean blocks."""
+    out = root / "published"
+    g = LAYERS["g_max"]
+    codes, _ = quantise(np.where(OCEAN, np.nan, 5.0), OCEAN, *g.encode, step=g.resolution)
+    n = len(pts.POINT_LAYOUTS[layout])
+    for d in dates:
+        if with_g_max:
+            (out / "fields" / d).mkdir(parents=True, exist_ok=True)
+            (out / "fields" / d / "g_max.png").write_bytes(scalar_png(codes))
+        (out / "fields" / d).mkdir(parents=True, exist_ok=True)
+        (out / "fields" / d / "olr.png").write_bytes(f"olr-{d}".encode())
+        folder = out / "points" / d
+        folder.mkdir(parents=True, exist_ok=True)
+        for ty in range(pts.NTY):
+            for tx in range(pts.NTX):
+                a = np.full((n, pts.TILE, pts.TILE), 7 + len(d), dtype="<u2")  # old fields marked
+                (folder / pts.tile_name(tx, ty)).write_bytes(a.tobytes())
+    (out / "clim").mkdir(parents=True, exist_ok=True)
+    (out / "clim" / "clim.json").write_text(json.dumps(CLIM))
+    (out / "series" / "olr").mkdir(parents=True, exist_ok=True)
+    (out / "series" / "olr" / "0_0.bin").write_bytes(b"olr-series")
+    from pipeline.publish import build_manifest
+
+    built = ["g_max", "olr"]
+    stamp = "2026-11-09T00:00:00Z"
+    manifest = build_manifest(list(dates), stamp, built, CLIM, RADIATIVE, OCEAN_BLOCK)
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    store = LocalStore(root / "bucket")
+    deploy.upload(store, out)
+    return store
+
+
+def save_state(store: LocalStore, root, day: str, scale: float, basis_world_tw=None) -> None:
+    """Put a saved day (`state/bio/{day}.npz`) in the store: a land flux of `scale` times a base."""
+    base = np.where(LAND, 1.0, 0.0)
+    per = scale / derived.world_power_tw(
+        np.where(OCEAN, np.nan, derived.carbon_power_from_mass_flux(base, "co2"))
+    )
+    fields = {"gpp": base * per * 1.0, "reco": base * per * 0.8}
+    path = root / "tmp" / f"{day}.npz"
+    bio.save_day(path, fields)
+    store.put(f"state/bio/{day}.npz", path)
+
+
+class Ads(FakeQueue):
+    def __init__(self, tmp_path, *args, **kw):
+        super().__init__(tmp_path, *args, **kw)
+        tmp_path.mkdir(parents=True, exist_ok=True)  # where its downloads are written
+
+    def check_authentication(self):
+        return {"id": 1}
+
+
+def run(store, tmp_path, ads=None, tag="run", **kw):
+    work = tmp_path / tag / "work"
+    out = tmp_path / tag / "out"
+    kw.setdefault("log", lambda m: None)
+    return bio.run_bio_daily(store, out, work, ads, **kw), out, work
+
+
+# ---- adding the layers to published dates ------------------------------------------------
+
+
+def test_published_dates_with_a_saved_day_get_the_three_layers_and_the_rest_is_untouched(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    save_state(store, tmp_path, "2026-11-02", 150.0)
+    before = store.list("")
+    result, out, _ = run(store, tmp_path)
+    assert sorted(result.patched) == ["2026-11-01", "2026-11-02"]
+    after = store.list("")
+    for lid in BIO:
+        for d in ("2026-11-01", "2026-11-02"):
+            assert f"fields/{d}/{lid}.png" in after
+        assert f"series/{lid}/0_0.bin" in after and f"series/{lid}/35_17.bin" in after
+        assert f"fields/2026-11-03/{lid}.png" not in after  # no saved day yet
+    for key, info in before.items():  # nothing that was published has changed or gone
+        assert key in after
+        if key != "manifest.json" and not key.startswith("points/"):
+            assert after[key].size == info.size and after[key].md5 == info.md5, key
+    # a runner that started empty downloaded only what it needed
+    assert not (out / "fields" / "2026-11-01" / "olr.png").exists()
+    assert not (out / "points" / "2026-11-03").exists()
+
+
+def test_the_manifest_keeps_everything_but_gains_the_built_layers(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    old = json.loads((tmp_path / "bucket" / "manifest.json").read_text())
+    run(store, tmp_path)
+    new = json.loads((tmp_path / "bucket" / "manifest.json").read_text())
+    assert new["dates"] == old["dates"]
+    assert set(new["built_layers"]) == set(old["built_layers"]) | set(BIO)
+    # the blocks the job did not make must come through unchanged: a partial data root must
+    # not blank Climate mode (clim), the strip's radiative values or the ocean overlay
+    assert new["clim"] == old["clim"] and new["clim"] is not None
+    assert new["radiative"] == old["radiative"] and new["radiative"]
+    assert new["ocean"] == old["ocean"] and new["ocean"]
+    assert "6" in new["groups"] and new["layers"]["bio_gpp"]["group"] == 6
+
+
+def test_point_chunks_are_upgraded_and_keep_their_old_fields(tmp_path):
+    store = make_published(tmp_path, layout=1)  # the 29-field layout of milestone 25
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path)
+    tile = pts.read_tile((tmp_path / "bucket" / "points" / "2026-11-01" / "10_5.bin").read_bytes())
+    assert len(tile) == len(pts.POINT_FIELDS) == 32
+    assert (tile["olr"] == 7 + len("2026-11-01")).all()  # the old fields as they were
+    assert (tile["human_heat"] == 7 + len("2026-11-01")).all()
+    for lid in BIO:
+        assert (tile[lid] >= NODATA).all()
+    # a date not patched keeps its old chunks, 29 fields
+    other = (tmp_path / "bucket" / "points" / "2026-11-02" / "10_5.bin").read_bytes()
+    assert len(other) == 29 * 20 * 20 * 2
+
+
+def test_the_layers_are_land_only_free_energy_and_nee_is_gpp_minus_reco(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path)
+    folder = tmp_path / "bucket" / "fields" / "2026-11-01"
+    px = {lid: png_to_ints((folder / f"{lid}.png").read_bytes()) for lid in BIO}
+    for codes in px.values():
+        assert (codes[OCEAN] == MASKED).all() and (codes[LAND] > MASKED).all()
+    from pipeline.encode import decode
+
+    v = {k: decode(px[k], *LAYERS[k].encode, step=LAYERS[k].resolution) for k in BIO}
+    net = (v["bio_gpp"] - v["bio_reco"])[LAND]
+    np.testing.assert_allclose(v["bio_nee"][LAND], net, atol=0.011)
+    world = derived.world_power_tw(np.where(OCEAN, np.nan, v["bio_gpp"]))
+    assert world == pytest.approx(100, rel=0.01)
+    # a point chunk's field holds the same codes as the PNG
+    tx, ty = _land_tile()
+    chunk = tmp_path / "bucket" / "points" / "2026-11-01" / pts.tile_name(tx, ty)
+    tile = pts.read_tile(chunk.read_bytes())
+    sl = (slice(ty * 20, (ty + 1) * 20), slice(tx * 20, (tx + 1) * 20))
+    np.testing.assert_array_equal(tile["bio_gpp"], px["bio_gpp"][sl])
+
+
+def _land_tile():
+    """(tx, ty) of a 10 degree tile that holds land in the synthetic mask."""
+    for ty in range(pts.NTY):
+        for tx in range(pts.NTX):
+            if LAND[ty * 20 : (ty + 1) * 20, tx * 20 : (tx + 1) * 20].sum() > 100:
+                return tx, ty
+    raise AssertionError("no land tile")
+
+
+def test_the_series_has_a_date_per_published_date_and_no_data_where_there_is_no_layer(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-02", 100.0)
+    run(store, tmp_path)
+    tx, ty = _land_tile()
+    data = (tmp_path / "bucket" / "series" / "bio_gpp" / f"{tx}_{ty}.bin").read_bytes()
+    dates, codes = pts.read_series(data)
+    assert dates == DATES and codes.shape == (3, 20, 20)
+    assert (codes[0] == NODATA).all() and (codes[2] == NODATA).all()
+    assert (codes[1] >= NODATA).all() and codes[1].max() > MASKED
+
+
+def test_a_second_run_finds_nothing_to_do_and_writes_nothing(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path, tag="one")
+    before = store.list("")
+    result, _, _ = run(store, tmp_path, tag="two")
+    assert result.patched == []
+    after = store.list("")
+    assert {k: v.md5 for k, v in before.items()} == {k: v.md5 for k, v in after.items()}
+
+
+def test_at_most_max_dates_are_patched_per_run_newest_first(tmp_path):
+    store = make_published(tmp_path)
+    for d, s in zip(DATES, (90.0, 100.0, 110.0), strict=True):
+        save_state(store, tmp_path, d, s)
+    result, _, _ = run(store, tmp_path, max_dates=2, tag="a")
+    assert sorted(result.patched) == ["2026-11-02", "2026-11-03"]
+    result, _, _ = run(store, tmp_path, max_dates=2, tag="b")
+    assert result.patched == ["2026-11-01"]  # the rest on the next run
+
+
+def test_a_day_whose_world_gpp_is_out_of_range_leaves_the_date_without_the_layers(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 20.0)  # far below 60 TW
+    save_state(store, tmp_path, "2026-11-02", 100.0)
+    result, _, _ = run(store, tmp_path)
+    assert result.patched == ["2026-11-02"]
+    assert "2026-11-01" in result.skipped and "world GPP" in result.skipped["2026-11-01"]
+    keys = store.list("fields/2026-11-01/")
+    assert not any("bio_" in k for k in keys)  # the date itself stays published
+    assert "fields/2026-11-01/g_max.png" in keys
+
+
+def test_a_date_without_a_land_sea_mask_or_point_chunks_is_skipped_not_fatal(tmp_path):
+    store = make_published(tmp_path, with_g_max=False)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    result, _, _ = run(store, tmp_path)
+    assert result.patched == [] and "2026-11-01" in result.skipped
+
+
+def test_force_rebuilds_from_the_saved_days_with_another_mass_basis(tmp_path):
+    store = make_published(tmp_path)
+    # a field that is carbon mass: 160 TW read as carbon, 3.67 times too much read as CO2
+    base = np.where(LAND, 1.0, 0.0)
+    per = 160.0 / derived.world_power_tw(
+        np.where(OCEAN, np.nan, derived.carbon_power_from_mass_flux(base, "carbon"))
+    )
+    path = tmp_path / "tmp" / "2026-11-01.npz"
+    bio.save_day(path, {"gpp": base * per, "reco": base * per * 0.9})
+    store.put("state/bio/2026-11-01.npz", path)
+    result, _, _ = run(store, tmp_path, tag="co2")
+    assert result.patched == [] and "mass basis" in result.skipped["2026-11-01"]
+    result, _, _ = run(store, tmp_path, tag="carbon", basis="carbon")
+    assert result.patched == ["2026-11-01"]
+    first = (tmp_path / "bucket" / "fields" / "2026-11-01" / "bio_gpp.png").read_bytes()
+    result, _, _ = run(store, tmp_path, tag="force", basis="carbon", force=True)
+    assert result.patched == ["2026-11-01"]  # rebuilt, not skipped
+    assert (tmp_path / "bucket" / "fields" / "2026-11-01" / "bio_gpp.png").read_bytes() == first
+
+
+def test_saved_days_older_than_the_window_are_deleted_from_the_store(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    save_state(store, tmp_path, "2026-09-15", 100.0)  # before the oldest published date
+    run(store, tmp_path)
+    keys = store.list("state/bio/")
+    assert "state/bio/2026-11-01.npz" in keys and "state/bio/2026-09-15.npz" not in keys
+
+
+# ---- asking the ADS across runs ----------------------------------------------------------
+
+
+def test_the_first_run_only_submits_and_remembers_the_requests(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads", polls_until_done=0)
+    result, _, _ = run(store, tmp_path, ads)
+    assert result.fetch.submitted and result.patched == []
+    pending = json.loads((tmp_path / "bucket" / "state" / "bio" / "pending.json").read_text())
+    assert sorted(d for job in pending.values() for d in job["days"]) == DATES
+    assert not [k for k in store.list("fields/") if "bio_" in k]
+
+
+def test_the_second_run_collects_saves_the_days_and_publishes_the_layers(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads", polls_until_done=0)
+    ads.scale = scale_for(70.0)  # day 1 is 70 TW, day 2 140, day 3 210: all within 60-300
+    run(store, tmp_path, ads, tag="one")
+    result, _, _ = run(store, tmp_path, ads, tag="two")
+    assert sorted(result.fetch.saved) == [date.fromisoformat(d) for d in DATES]
+    assert sorted(result.patched) == DATES
+    keys = store.list("state/bio/")
+    for d in DATES:
+        assert f"state/bio/{d}.npz" in keys
+    assert json.loads((tmp_path / "bucket" / "state" / "bio" / "pending.json").read_text()) == {}
+
+
+def test_saved_days_and_pending_requests_reach_the_store_before_any_layer_and_the_manifest_last(
+    tmp_path,
+):
+    from _store_helpers import RecordingStore
+
+    store = make_published(tmp_path)
+    recording = RecordingStore(tmp_path / "bucket")
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    ads = Ads(tmp_path / "ads", polls_until_done=0)
+    run(recording, tmp_path, ads)
+    puts = recording.puts
+    first_layer = next(i for i, k in enumerate(puts) if k.startswith("fields/"))
+    assert puts.index("state/bio/pending.json") < first_layer
+    assert puts[-1] == "manifest.json" and puts.count("manifest.json") == 1
+
+
+def test_bad_credentials_change_nothing(tmp_path):
+    store = make_published(tmp_path)
+    before = {k: v.md5 for k, v in store.list("").items()}
+    ads = Ads(tmp_path / "ads")
+    ads.check_authentication = lambda: (_ for _ in ()).throw(PermissionError("401"))
+    with pytest.raises(PermissionError):
+        run(store, tmp_path, ads)
+    assert {k: v.md5 for k, v in store.list("").items()} == before
+
+
+def test_an_ads_that_rejects_requests_does_not_stop_the_dates_it_already_has(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    ads = Ads(tmp_path / "ads")
+    ads.submit_error = ValueError("400: invalid")
+    result, _, _ = run(store, tmp_path, ads)
+    assert result.patched == ["2026-11-01"] and result.fetch.failed
+
+
+def test_without_a_client_it_rebuilds_from_the_saved_days_alone(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    result, _, _ = run(store, tmp_path, None)
+    assert result.patched == ["2026-11-01"] and result.fetch is None
+
+
+def test_an_empty_store_is_not_an_error(tmp_path):
+    result, _, _ = run(LocalStore(tmp_path / "empty"), tmp_path, Ads(tmp_path / "ads"))
+    assert result.patched == []
+
+
+def test_it_reports_the_sizes_the_storage_budget_needs(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    result, _, _ = run(store, tmp_path)
+    m = result.measured
+    assert m["png_files"] == 3 and 0 < m["png_largest_bytes"] < 400_000
+    assert m["series_files"] == 3 * 648 and m["points_patched"] == 648
+    assert result.uploaded.uploaded > 3 * 648  # PNGs, chunks, series and the manifest

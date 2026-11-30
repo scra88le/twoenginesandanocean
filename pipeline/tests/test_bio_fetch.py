@@ -43,6 +43,7 @@ class FakeQueue:
         self.submit_error: Exception | None = None
         self.download_error: Exception | None = None
         self.bad_file = False
+        self.scale = 1.0  # the synthetic files' flux scale
 
     def submit(self, collection, request):
         assert collection == "cams-global-greenhouse-gas-forecasts"
@@ -68,7 +69,8 @@ class FakeQueue:
                     return target
                 first, last = (date.fromisoformat(x) for x in job.request["date"][0].split("/"))
                 n = (last - first).days + 1
-                path, _, _ = cams_file(queue.tmp / f"{request_id}.nc", days(first, n))
+                where = queue.tmp / f"{request_id}.nc"
+                path, _, _ = cams_file(where, days(first, n), scale=queue.scale)
                 shutil.copy(path, target)
                 return target
 
