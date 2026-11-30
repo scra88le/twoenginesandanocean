@@ -23,17 +23,15 @@ from typing import Any
 
 import numpy as np
 
+from .fetch import V3_VARIABLES
+
 CDS = "https://cds.climate.copernicus.eu/api/catalogue/v1/collections/"
 ADS = "https://ads.atmosphere.copernicus.eu/api/catalogue/v1/collections/"
 USER_AGENT = "earth-heat-engine-source-checks"
 
-# The ERA5 inputs added for v3 (key -> CDS name), checked in the daily-statistics and the
+# The ERA5 inputs v3 will need (key -> CDS name), checked in the daily-statistics and the
 # monthly-means datasets.
-V3_ERA5 = {
-    "ssrd": "surface_solar_radiation_downwards",
-    "ewss": "eastward_turbulent_surface_stress",
-    "nsss": "northward_turbulent_surface_stress",
-}
+V3_ERA5 = {key: v.cds_name for key, v in V3_VARIABLES.items()}
 ERA5_DATASETS = (
     "derived-era5-single-levels-daily-statistics",
     "reanalysis-era5-single-levels-monthly-means",

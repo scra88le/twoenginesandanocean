@@ -30,7 +30,7 @@ import xarray as xr
 
 from .convert import tidy_dataset
 from .derived import compute_layers, radiative_summary
-from .fetch import _FAILED, VARIABLES, FetchSpec, submit
+from .fetch import _FAILED, V3_VARIABLES, VARIABLES, FetchSpec, submit
 from .layers import ANOMALY
 from .load import NC_TO_KEY
 
@@ -98,7 +98,7 @@ def chunk_request(first: int, last: int, part: Part = MAIN) -> FetchSpec:
     """One request: the raw inputs of `part` for every month of `first`..`last`."""
     request = {
         "product_type": ["monthly_averaged_reanalysis"],
-        "variable": [VARIABLES[k].cds_name for k in part.keys],
+        "variable": [{**VARIABLES, **V3_VARIABLES}[k].cds_name for k in part.keys],
         "year": [str(y) for y in range(first, last + 1)],
         "month": [f"{m:02d}" for m in range(1, 13)],
         "time": ["00:00"],

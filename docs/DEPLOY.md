@@ -184,7 +184,7 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
 
 ### Checking what a dataset is called
 
-Actions → Check sources → Run workflow asks the public catalogues (CDS, ADS, Copernicus Marine) and EcoBase for the dataset IDs, variable names and units that docs/PROPOSALS-v3.md says to confirm, and prints the answers in the run's summary. It needs no secrets. Tick `probe_era5` to also make one real request for `ssrd`, `ewss` and `nsss` (it can queue for hours): do that before merging the change that fetches them, because a name the CDS rejects would fail the daily job's whole sums request. Put what it finds in `docs/DECISIONS.md`.
+Actions → Check sources → Run workflow asks the public catalogues (CDS, ADS, Copernicus Marine) and EcoBase for the dataset IDs, variable names and units that docs/PROPOSALS-v3.md says to confirm, and prints the answers in the run's summary. It needs no secrets. Tick `probe_era5` to also make one real request for `ssrd`, `ewss` and `nsss` (it can queue for hours): do that before milestone 31 starts fetching them daily, because a name the CDS rejects would fail the daily job's whole sums request. Put what it finds in `docs/DECISIONS.md`.
 
 ## Costs and limits
 

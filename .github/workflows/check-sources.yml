@@ -4,8 +4,8 @@ name: Check sources
 # docs/PROPOSALS-v3.md's datasets are really called, and reports it in the run's summary and as
 # an artifact, so the answers can go into docs/DECISIONS.md before any loader is written
 # against a guess. Needs no secrets. With `probe_era5` it also makes one real request for the
-# three ERA5 inputs added for v3 (ssrd, ewss, nsss) and checks their names, units and values:
-# run that before merging the change that fetches them, because a name the CDS rejects would
+# three ERA5 inputs v3 will need (ssrd, ewss, nsss) and checks their names, units and values:
+# run that before milestone 31 starts fetching them daily, because a name the CDS rejects would
 # fail the daily job's whole sums request.
 
 on:
