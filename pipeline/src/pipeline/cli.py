@@ -273,7 +273,9 @@ def _check_sources(args: argparse.Namespace) -> int:
         def era5() -> list[str]:
             return sources.probe_era5(client(), args.out.parent / "probe")
 
-    checks = sources.default_checks(sources.marine_describe(), sources.http_probe, era5)
+    checks = sources.default_checks(
+        sources.marine_describe(), sources.http_probe, era5, sources.marine_search()
+    )
     report = sources.run_checks(sources.get_json, checks)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(report)

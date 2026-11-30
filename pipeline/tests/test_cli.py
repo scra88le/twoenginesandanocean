@@ -173,6 +173,7 @@ def test_check_sources_writes_the_report_and_survives_dead_catalogues(
     monkeypatch.setattr(sources, "get_json", dead)
     monkeypatch.setattr(sources, "http_probe", lambda url: (200, url))
     monkeypatch.setattr(sources, "marine_describe", lambda: None)
+    monkeypatch.setattr(sources, "marine_search", lambda: None)
     out = tmp_path / "report.md"
     assert main(["check-sources", "--out", str(out)]) == 0
     report = out.read_text()
