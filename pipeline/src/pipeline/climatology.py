@@ -30,7 +30,7 @@ import xarray as xr
 
 from .convert import tidy_dataset
 from .derived import compute_layers, radiative_summary
-from .fetch import _FAILED, VARIABLES, FetchSpec, submit
+from .fetch import _FAILED, V3_VARIABLES, VARIABLES, FetchSpec, submit
 from .layers import ANOMALY
 from .load import NC_TO_KEY
 
@@ -83,8 +83,11 @@ MAIN = Part("main", MONTHLY, CLIM_KEYS)
 # mean-flow particles. The pressure-level winds come from a different dataset.
 SURFACE = Part("surface", MONTHLY, ("str", "u10", "v10", "u100", "v100"))
 PRESSURE = Part("pressure", PRESSURE_MONTHLY, ("u250", "v250"), {"pressure_level": ["250"]})
-PARTS = (MAIN, SURFACE, PRESSURE)
-EXTRA_PARTS = (SURFACE, PRESSURE)
+# 2026-11-29 (proposal v3): downward surface solar for `sk_ratio` and the two surface stresses
+# for `w_wind`. Same dataset as SURFACE, so the CDS queue limit makes it wait its turn.
+STRESS = Part("stress", MONTHLY, ("ewss", "nsss", "ssrd"))
+PARTS = (MAIN, SURFACE, PRESSURE, STRESS)
+EXTRA_PARTS = (SURFACE, PRESSURE, STRESS)
 
 
 def year_chunks(first: int = FIRST_YEAR, last: int = LAST_YEAR, size: int = CHUNK_YEARS):
@@ -95,7 +98,7 @@ def chunk_request(first: int, last: int, part: Part = MAIN) -> FetchSpec:
     """One request: the raw inputs of `part` for every month of `first`..`last`."""
     request = {
         "product_type": ["monthly_averaged_reanalysis"],
-        "variable": [VARIABLES[k].cds_name for k in part.keys],
+        "variable": [{**VARIABLES, **V3_VARIABLES}[k].cds_name for k in part.keys],
         "year": [str(y) for y in range(first, last + 1)],
         "month": [f"{m:02d}" for m in range(1, 13)],
         "time": ["00:00"],

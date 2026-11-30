@@ -182,6 +182,10 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
   `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets. The CORS origin is then your
   `*.pages.dev` or custom domain.
 
+### Checking what a dataset is called
+
+Actions → Check sources → Run workflow asks the public catalogues (CDS, ADS, Copernicus Marine) and EcoBase for the dataset IDs, variable names and units that docs/PROPOSALS-v3.md says to confirm, and prints the answers in the run's summary. It needs no secrets. Tick `probe_era5` to also make one real request for `ssrd`, `ewss` and `nsss` (it can queue for hours): do that before milestone 31 starts fetching them daily, because a name the CDS rejects would fail the daily job's whole sums request. Put what it finds in `docs/DECISIONS.md`.
+
 ## Costs and limits
 
 - **Storage:** the window is 365 days (`publish.KEEP_DAYS`), reached by one new date a day from the
@@ -191,6 +195,7 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
   (USD 0.015 per GB-month). At 90 days it was 3.4 GB: maps 0.9 GB, point chunks 1.4 GB, series 1.0 GB,
   climatology 0.2 GB. The ocean overlay adds about 0.15 GB: eight PNGs of 50–100 kB per date
   (`ocean/`) and one 0.7 MB file per day of state (`state/ocean/`, 120 days). R2's free tier is 10 GB.
+- **Compression:** since 2026-11-29 new point and series chunks go up gzip-compressed (about 0.6 of their size). The chunks already in the bucket stay plain until Actions → Compress stored chunks → Run workflow is run once (about 100 000 writes, safe to repeat; it waits for the daily build, which writes the same series). Check the bucket's size afterwards.
 - **Writes:** a daily run uploads about 15 000 objects (the rebuilt series plus a day's maps and
   points), about 450 000 a month. R2's free tier is 1 million write operations a month.
 - **Runner time:** the run downloads about 425 MB of state (about 2 000 files; measured against

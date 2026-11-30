@@ -15,12 +15,13 @@ from __future__ import annotations
 
 import json
 import re
+import tempfile
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from .store import Store, file_md5
+from .store import Store, is_gzipped
 
 MANIFEST = "manifest.json"
 STATE_KEY = "state/pending.json"
@@ -48,15 +49,34 @@ def _local(out: Path, subdir: str) -> dict[str, Path]:
 def _put_changed(
     store: Store, files: dict[str, Path], remote: dict, workers: int
 ) -> tuple[int, int]:
-    """Upload the files that differ from what the store has. Returns (uploaded, skipped)."""
-    changed = [
-        k for k, p in files.items()
-        if k not in remote or remote[k].size != p.stat().st_size or remote[k].md5 != file_md5(p)
-    ]  # fmt: skip
+    """Upload the files that differ from what the store has. Returns (uploaded, skipped).
+    The store does the comparison, because what it keeps may not be the file's own bytes
+    (chunks are stored compressed)."""
     with ThreadPoolExecutor(workers) as pool:
-        for _ in pool.map(lambda k: store.put(k, files[k]), changed):
-            pass  # iterating re-raises the first failure
-    return len(changed), len(files) - len(changed)
+        wrote = list(pool.map(lambda k: store.put_if_changed(k, files[k], remote.get(k)), files))
+    n = sum(wrote)  # iterating pool.map re-raised the first failure
+    return n, len(files) - n
+
+
+def compress_store(
+    store: Store, log: Callable[[str], None] = lambda _m: None, workers: int = WORKERS
+) -> UploadResult:
+    """One-off: store the point and series chunks published before compression was added
+    gzip-compressed. Each is downloaded (a compressed one comes back decompressed), then put
+    back through `put_if_changed`, so a chunk that is already compressed is left alone and a
+    second run writes nothing."""
+    remote = store.list("")
+    chunks = [k for k in remote if is_gzipped(k)]
+
+    def one(key: str) -> bool:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chunk.bin"
+            return store.get(key, path) and store.put_if_changed(key, path, remote[key])
+
+    with ThreadPoolExecutor(workers) as pool:
+        wrote = sum(pool.map(one, chunks))
+    log(f"{len(chunks)} chunks checked, {wrote} compressed")
+    return UploadResult(uploaded=wrote, skipped=len(remote) - wrote)
 
 
 def upload(

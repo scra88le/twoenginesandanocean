@@ -1,0 +1,52 @@
+name: Compress stored chunks
+
+# One-off, by hand. Point and series chunks published before milestone 28 are stored as plain
+# uint16; new uploads are gzip-compressed (about 0.6 of the size, with `Content-Encoding: gzip`,
+# which browsers undo themselves). This rewrites the old ones in the same form
+# (`pipeline.cli compress-store`). It is safe to run twice: a chunk already compressed is left
+# alone. About 100 000 objects on the first run, which is a tenth of a month's free write
+# allowance, so run it once and check the bucket's size afterwards.
+#
+# It shares the daily build's concurrency group: the daily job replaces the same series chunks,
+# and a stale copy written back over a fresh one would lose a day.
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: daily-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  compress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      STORE_URL: ${{ vars.STORE_URL }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_ENDPOINT_URL: ${{ vars.S3_ENDPOINT_URL }}
+      AWS_DEFAULT_REGION: auto
+    steps:
+      - name: Check the configuration
+        run: |
+          missing=""
+          for name in STORE_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set:$missing. See docs/DEPLOY.md."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/pyproject.toml
+      - run: pip install -e "./pipeline[deploy]"
+      - name: Compress the chunks
+        run: python -m pipeline.cli compress-store --store "$STORE_URL"

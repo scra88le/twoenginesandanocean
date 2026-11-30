@@ -13,6 +13,7 @@ Audience: informed non-specialists (energy professionals, students, climate-lite
 ## Working rules for Claude
 
 - Current work: docs/PROPOSALS-v2.md, milestones 14–22. Where it conflicts with this file, the proposal wins
+- Engine three, life (docs/PROPOSALS-v3.md, milestones 28–35; the plan is docs/PLAN-v3.md, its Phase 0 landed 2026-11-29: see `docs/DECISIONS.md`). Where it conflicts with this file, the proposal wins.
 - Technosphere work (milestones 24–27, requested 2026-11-01): Kleidon's free-energy cascade for human energy use, filling the Humans group. It overrides the proposal's "human layers stay skipped".
 - Work milestone by milestone (see **Milestones**). Finish one, run its tests, then stop and summarise before starting the next.
 - **Test-first** for `pipeline.derived`, unit/sign conversions and encoding round-trips.
@@ -29,7 +30,7 @@ Audience: informed non-specialists (energy professionals, students, climate-lite
 
 ```
 /pipeline/pyproject.toml
-/pipeline/src/pipeline Python package: fetch.py, load.py, convert.py, tidy.py, derived.py, layers.py, info.py, encode.py, points.py, climatology.py, publish.py, validate.py, run.py, store.py, deploy.py, daily.py, ocean.py, human.py, cli.py
+/pipeline/src/pipeline Python package: fetch.py, load.py, convert.py, tidy.py, derived.py, layers.py, info.py, encode.py, points.py, climatology.py, publish.py, validate.py, run.py, store.py, deploy.py, daily.py, ocean.py, human.py, sources.py, cli.py
 /pipeline/tests        pytest
 /out                   local build output (git-ignored); the data root for `npm run dev`
 /web                   Vite + TypeScript front end
@@ -45,6 +46,8 @@ Audience: informed non-specialists (energy professionals, students, climate-lite
 /.github/workflows/daily.yml    scheduled build, validate and upload; keep-alive; smoke test
 /.github/workflows/site.yml     build the front end and publish it to GitHub Pages; smoke test
 /.github/workflows/human.yml    by hand, yearly: build the technosphere grids (EDGAR etc.) into the store
+/.github/workflows/compress-store.yml  by hand, once: store the chunks published before 2026-11-29 gzip-compressed
+/.github/workflows/check-sources.yml   by hand: ask the public catalogues what proposal v3's datasets are called; `probe_era5` makes one real request for the new ERA5 inputs
 /.github/workflows/human-publish.yml  by hand, after the grids: add the human layers to the published data (`human --sync`, no local data root)
 /docs/DEPLOY.md                 setting up the bucket, secrets and workflows; running it day to day
 /README.md                      what this is and where things are
@@ -73,6 +76,8 @@ python -m pipeline.cli daily --store s3://BUCKET [--days 10]         # the daily
 pip install -e "./pipeline[ocean]"                                   # the ocean overlay needs the copernicusmarine toolbox
 python -m pipeline.cli ocean [--store s3://BUCKET] [--max-fetch 15]  # AMOC overlay for the published dates (Copernicus Marine GLO12)
 python -m pipeline.cli human-static [--fetch] [--inputs raw/human] [--year YYYY] [--store s3://BUCKET]  # technosphere grids (components + monthly frames) -> work/human/human_YEAR.nc + summary_YEAR.json [-> state/human/]
+python -m pipeline.cli compress-store [--store s3://BUCKET]          # one-off: rewrite the chunks already published gzip-compressed (the Compress stored chunks workflow)
+python -m pipeline.cli check-sources [--out work/source-checks.md] [--probe-era5]  # the Check sources workflow
 python -m pipeline.cli human --out ./out [--store s3://BUCKET [--sync]] [--start 2026-07-28] [--force]  # add the human layers to published dates and the climate frames; then `upload`. --sync: pull what is needed from the store and publish the result (the Technosphere layers workflow)
 
 # Front end
@@ -126,6 +131,7 @@ pip install -e "./pipeline[tools]" && python pipeline/scripts/export_colormaps.p
 - **Land-sea mask.** `g_max` and `j_ratio` are land-only, so the pipeline needs `lsm`. It is a static field, fetched in the single-levels mean request (`land_sea_mask`). A cell is land where `lsm` ≥ 0.5 after regridding. Ocean and sea-ice cells are both non-land, so no separate sea-ice field is needed.
 - **Credentials.** `CDSAPI_URL` and `CDSAPI_KEY` environment variables, else `~/.cdsapirc`. Each CDS dataset's licence must be accepted once on the CDS website before the API will serve it.
 - Accumulated energy (J m⁻² per day) → W m⁻²: divide by 86 400.
+- **ERA5 inputs proposal v3 will need, not fetched daily yet:** `ssrd` (`surface_solar_radiation_downwards`, W m⁻²), `ewss` and `nsss` (`eastward_turbulent_surface_stress`, `northward_turbulent_surface_stress`, accumulated N m⁻² s, so the same ÷ 86 400 gives N m⁻²). All `daily_sum`, none flipped (`ewss`/`nsss` are the stress on the surface, positive eastward and northward); `convert` handles them and their names are in `fetch.V3_VARIABLES`, outside `VARIABLES`. They join the daily fetch with the layers that use them (milestones 31 and 32), when the published dates are backfilled: the daily runner keeps no tidy files, so a field nothing consumes at build time is fetched and thrown away. `climatology.STRESS` is their 1991–2020 monthly request set. Their names are unconfirmed against the CDS until the Check sources workflow has run with `probe_era5`.
 - `tp` (m per day) → kg m⁻² s⁻¹: × 1000 ÷ 86 400. For display in mm day⁻¹: × 1000.
 - **Sign convention:** ECMWF fluxes are positive downwards. `pipeline.convert` flips the sign of `slhf`, `sshf`, `str` and `ttr` so that upward heat loss is positive, and renames the results so a flipped field can't be mistaken for a raw one:
 
@@ -299,10 +305,10 @@ All inputs are daily means in W m⁻² and K, taken from the converted fields, w
 /state/pending.json                 in-flight CDS request IDs (pipeline-only, not read by the front end)
 ```
 
-Point and series chunks are little-endian uint16 and use the same per-layer packing and reserved codes as the PNGs (`pipeline.points`).
+Point and series chunks are little-endian uint16 and use the same per-layer packing and reserved codes as the PNGs (`pipeline.points`). In the bucket they are stored **gzip-compressed** (`.bin` under `points/`, `series/`, `clim/points/`, `clim/series/`, `clim/year/series/`; `store.is_gzipped`) with `Content-Encoding: gzip`, which browsers undo themselves; `./out` and a `file://` store keep them plain. The compressed form is deterministic, so `deploy` compares what the store keeps (`put_if_changed`) and an unchanged chunk is not rewritten. Chunks published before 2026-11-29 are plain until `compress-store` has run; both read the same.
 
 - Tiles: 36 × 18; tile (tx, ty) covers grid columns 20·tx … 20·tx + 19 and rows 20·ty … 20·ty + 19 (row 0 is the north). Within a tile, cells are row-major.
-- Point chunk: the fields in the manifest's `points.fields` order (the 25 original layers, then the extras `t_skin` = T_s and `j_opt` = J_opt, which the readout needs but which aren't map layers, then the layers added later, `human_work` and `human_heat`), field-major. Layers not built yet are code 0. Extras are computed in `pipeline.derived` and their encodings are in the manifest's `points.extras`. A chunk written before milestone 25 is a prefix of the current layout (`points.LEGACY_POINT_FIELDS`, 27 fields): the front end reads its missing fields as no data, and `human` upgrades the chunks of the dates it fills.
+- Point chunk: the fields in the manifest's `points.fields` order (the 25 original layers, then the extras `t_skin` = T_s and `j_opt` = J_opt, which the readout needs but which aren't map layers, then the layers added later, `human_work` and `human_heat`), field-major. Layers not built yet are code 0. Extras are computed in `pipeline.derived` and their encodings are in the manifest's `points.extras`. A chunk written before milestone 25 is a prefix of the current layout (`points.LEGACY_POINT_FIELDS`, 27 fields): the front end reads its missing fields as no data, and `human` upgrades the chunks of the dates it fills. Each later generation of layers is appended to `layers.LATE_POINT_GENERATIONS` (and goes at the end of `_SPECS`), and `points.POINT_LAYOUTS` lists every layout, told apart by length. Appending a layer to `LAYERS` alone would put it before the extras and break every published chunk.
 - Series chunk: `EHS1`, uint32 n, n uint32 dates as YYYYMMDD, then n × 400 codes, date-major. The dates are in the file because published dates can have gaps, and so a series file is self-consistent whatever the manifest says at that moment. Each file is replaced atomically.
 - Series are rebuilt from the published PNGs after each backfill pass that published something, after `build`, and by `rebuild` / `series`.
 
@@ -335,7 +341,7 @@ Full-bleed dark map with six overlays:
 
 ### Layer menu
 
-- Layers in the 5 groups of the catalogue, each group with a one-line explanation (manifest `groups`), each layer with a one-line description (plain name first) and an (i) info button. `advanced` layers are collapsed under "More layers" in each group; the group opens by itself when the active layer is one of them.
+- Layers in the groups of the catalogue (5 today; group 6, Engine three, is defined but not published until it has a layer, and the menu orders groups by where their first layer sits in `MENU`, not by number, so it will sit between Water and Humans), each group with a one-line explanation (manifest `groups`), each layer with a one-line description (plain name first) and an (i) info button. `advanced` layers are collapsed under "More layers" in each group; the group opens by itself when the active layer is one of them.
 - One raster active at a time.
 - Overlay toggles:
   - Wind particles, with a level selector (10 m / 100 m / 250 hPa), usable over any raster.

@@ -60,6 +60,20 @@ VARIABLES: dict[str, Variable] = dict(
 
 ACCUMULATED = tuple(k for k, v in VARIABLES.items() if v.statistic == "sum")
 
+# The ERA5 inputs proposal v3 will need: `ssrd` for sk_ratio (F21), `ewss` and `nsss` for
+# w_wind (F17). NOT in VARIABLES, so not fetched daily: the daily runner keeps no tidy files, so
+# a field nothing consumes at build time is fetched and thrown away. They move into VARIABLES in
+# the milestone whose layers use them (31 and 32), with the published dates backfilled then. Until
+# then only the 1991-2020 request set (`climatology.STRESS`), the probe and the source check
+# use these names.
+V3_VARIABLES: dict[str, Variable] = dict(
+    [
+        _v("ssrd", "surface_solar_radiation_downwards", "sum"),
+        _v("ewss", "eastward_turbulent_surface_stress", "sum"),
+        _v("nsss", "northward_turbulent_surface_stress", "sum"),
+    ]
+)
+
 
 @dataclass(frozen=True)
 class FetchSpec:

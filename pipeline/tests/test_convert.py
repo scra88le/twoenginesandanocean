@@ -224,3 +224,33 @@ def test_tidy_dataset_converts_wraps_and_regrids():
     np.testing.assert_allclose(out["olr"].values, 240.0)
     assert out.attrs["date"] == "2026-10-01"
     assert out["olr"].attrs["units"] == "W m-2"
+
+
+# ---- the inputs added for proposal v3: ssrd and the two surface stresses ----------------
+
+
+def test_downward_solar_is_a_flux_and_is_not_flipped():
+    ds = convert_fields({"ssrd": field(250.0 * SECONDS_PER_DAY)})
+    assert list(ds.data_vars) == ["ssrd"]
+    assert float(ds["ssrd"][0, 0]) == pytest.approx(250.0)
+    assert ds["ssrd"].attrs["units"] == "W m-2" and ds["ssrd"].attrs["sign"] == "positive downward"
+
+
+def test_surface_stress_is_a_daily_mean_in_newtons_and_keeps_its_sign():
+    # ERA5 accumulates the stress as N m-2 s; the stress on the surface is positive eastward and
+    # northward, which is the sign the wind work tau . u_s needs, so nothing is flipped.
+    ds = convert_fields(
+        {"ewss": field(0.1 * SECONDS_PER_DAY), "nsss": field(-0.05 * SECONDS_PER_DAY)}
+    )
+    assert float(ds["ewss"][0, 0]) == pytest.approx(0.1)
+    assert float(ds["nsss"][0, 0]) == pytest.approx(-0.05)
+    for name in ("ewss", "nsss"):
+        assert ds[name].attrs["units"] == "N m-2"
+
+
+def test_the_v3_inputs_survive_the_regrid_under_their_own_names():
+    raw = {k: field(86_400.0) for k in ("ssrd", "ewss", "nsss")}
+    tidy = tidy_dataset(raw, "2026-11-30")
+    assert set(tidy.data_vars) == {"ssrd", "ewss", "nsss"}
+    for name in tidy.data_vars:
+        assert float(tidy[name].mean()) == pytest.approx(1.0)

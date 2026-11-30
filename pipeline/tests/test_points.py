@@ -155,3 +155,53 @@ def test_build_series_reads_published_pngs_and_fills_missing_dates_with_no_data(
 
 def test_build_series_without_a_manifest_does_nothing(tmp_path):
     assert build_series(tmp_path) == 0
+
+
+# ---- layouts: every chunk layout ever published stays readable --------------------------
+
+
+def test_point_layouts_nest_generation_by_generation():
+    from pipeline.points import point_layouts
+
+    layouts = point_layouts(("a", "b"), (("c",), ("d", "e")))
+    assert layouts == (("a", "b"), ("a", "b", "c"), ("a", "b", "c", "d", "e"))
+    assert all(new[: len(old)] == old for old, new in zip(layouts, layouts[1:], strict=False))
+
+
+def test_an_empty_generation_is_a_mistake():
+    from pipeline.points import point_layouts
+
+    with pytest.raises(ValueError, match="empty"):
+        point_layouts(("a",), (("b",), ()))
+
+
+def test_the_real_layouts_end_in_the_current_one_and_start_at_the_legacy_one():
+    from pipeline.points import LEGACY_POINT_FIELDS, POINT_LAYOUTS
+
+    assert POINT_LAYOUTS[0] == LEGACY_POINT_FIELDS
+    assert POINT_LAYOUTS[-1] == POINT_FIELDS
+    lengths = [len(layout) for layout in POINT_LAYOUTS]
+    assert len(set(lengths)) == len(lengths)  # told apart by length
+
+
+def test_a_chunk_of_any_published_generation_is_recognised_read_and_upgraded():
+    from pipeline.points import POINT_LAYOUTS, read_tile, tile_fields, upgrade_tile
+
+    for layout in POINT_LAYOUTS:
+        data = np.arange(len(layout) * TILE * TILE, dtype="<u2").tobytes()
+        assert tile_fields(data) == layout
+        assert list(read_tile(data)) == list(layout)
+        up = np.frombuffer(upgrade_tile(data), dtype="<u2").reshape(len(POINT_FIELDS), TILE, TILE)
+        old = np.frombuffer(data, dtype="<u2").reshape(len(layout), TILE, TILE)
+        assert (up[: len(layout)] == old).all()  # what was there is untouched
+        assert (up[len(layout) :] == NODATA).all()  # what is newer reads as no data
+
+
+def test_tile_fields_takes_the_layouts_as_an_argument_for_a_generation_not_built_yet():
+    from pipeline.points import point_layouts, tile_fields
+
+    layouts = point_layouts(("a", "b"), (("c",), ("d",)))
+    middle = bytes(3 * TILE * TILE * 2)
+    assert tile_fields(middle, layouts) == ("a", "b", "c")
+    with pytest.raises(ValueError, match="no known layout"):
+        tile_fields(bytes(7 * TILE * TILE * 2), layouts)

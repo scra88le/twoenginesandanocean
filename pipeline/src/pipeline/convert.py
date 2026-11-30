@@ -16,7 +16,10 @@ SECONDS_PER_DAY = 86_400
 # Raw name -> converted name, for fluxes whose sign is flipped.
 FLIPPED = {"ttr": "olr", "slhf": "le", "sshf": "h", "str": "lw_up"}
 # Raw accumulated energy fields (J m-2 per day, from daily_sum) -> W m-2.
-ENERGY_ACCUMULATED = ("tsr", "ttr", "ssr", "slhf", "sshf", "str", "bld")
+ENERGY_ACCUMULATED = ("tsr", "ttr", "ssr", "slhf", "sshf", "str", "bld", "ssrd")
+# Surface stress accumulates as N m-2 s per day, so a day's total over 86 400 s is the mean
+# stress in N m-2. It is the stress on the surface (positive eastward / northward): not flipped.
+STRESS_ACCUMULATED = ("ewss", "nsss")
 CONVERTED_NAMES = frozenset(FLIPPED.values())
 
 
@@ -48,6 +51,8 @@ def convert_fields(raw: Mapping[str, xr.DataArray]) -> xr.Dataset:
                 )
             else:
                 out[name] = flux.assign_attrs(units="W m-2", sign="positive downward")
+        elif name in STRESS_ACCUMULATED:
+            out[name] = accumulated_to_flux(da).assign_attrs(units="N m-2")
         elif name == "tp":
             out[name] = precip_to_kg_m2_s(da).assign_attrs(units="kg m-2 s-1")
         else:

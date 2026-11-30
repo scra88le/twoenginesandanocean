@@ -7,8 +7,8 @@ are little-endian uint16 codes with the per-field packing and reserved codes of 
 - Point chunk `points/{date}/{tx}_{ty}.bin`: every point field (`POINT_FIELDS`: the layers,
   then the readout extras, then the layers added later, `LATE_POINT_LAYERS`) for one date,
   field-major, each field 20 x 20 row-major. Layers not built yet are all code 0 (no data).
-  A chunk written before a later layer was added is a prefix of the current layout
-  (`LEGACY_POINT_FIELDS`), and readers treat its missing fields as no data.
+  A chunk written before a later layer was added is a prefix of the current layout (one of
+  `POINT_LAYOUTS`, told apart by length), and readers treat its missing fields as no data.
 - Series chunk `series/{layer}/{tx}_{ty}.bin`: one layer for the published dates. A header
   says which dates, because they can have gaps: b"EHS1", uint32 n, n uint32 dates as
   YYYYMMDD, then n x 400 codes, date-major. Being self-describing, a series file never
@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 
 from .encode import NODATA, SHAPE, png_to_ints
-from .layers import EXTRAS, LATE_POINT_LAYERS, LAYERS
+from .layers import EXTRAS, LATE_POINT_GENERATIONS, LATE_POINT_LAYERS, LAYERS
 
 TILE = 20
 NTY, NTX = SHAPE[0] // TILE, SHAPE[1] // TILE  # 18 x 36 = 648 tiles
@@ -35,8 +35,30 @@ POINT_FIELDS: tuple[str, ...] = (
     *EXTRAS,
     *LATE_POINT_LAYERS,
 )
-# The layout of the chunks published before milestone 25: a prefix of POINT_FIELDS.
-LEGACY_POINT_FIELDS: tuple[str, ...] = POINT_FIELDS[: len(POINT_FIELDS) - len(LATE_POINT_LAYERS)]
+
+
+def point_layouts(
+    base: tuple[str, ...], generations: tuple[tuple[str, ...], ...]
+) -> tuple[tuple[str, ...], ...]:
+    """Every chunk layout there has been, oldest first: `base`, then each generation of
+    late layers added on the end. Each layout is a prefix of the next, so a chunk is told
+    apart by its length and a reader treats the fields it lacks as no data."""
+    layouts = [tuple(base)]
+    for generation in generations:
+        if not generation:
+            raise ValueError("an empty generation of late point layers")
+        layouts.append(layouts[-1] + tuple(generation))
+    return tuple(layouts)
+
+
+# The chunk layouts published so far, oldest first; the last is POINT_FIELDS.
+POINT_LAYOUTS = point_layouts(
+    POINT_FIELDS[: len(POINT_FIELDS) - len(LATE_POINT_LAYERS)], LATE_POINT_GENERATIONS
+)
+if POINT_LAYOUTS[-1] != POINT_FIELDS:
+    raise RuntimeError("the late point layers must be the last fields of POINT_FIELDS")
+# The layout of the chunks published before milestone 25.
+LEGACY_POINT_FIELDS: tuple[str, ...] = POINT_LAYOUTS[0]
 SERIES_MAGIC = b"EHS1"
 
 
@@ -94,10 +116,12 @@ def _replace(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def tile_fields(data: bytes) -> tuple[str, ...]:
-    """The field layout of a point chunk, from its length (current or legacy)."""
+def tile_fields(
+    data: bytes, layouts: tuple[tuple[str, ...], ...] = POINT_LAYOUTS
+) -> tuple[str, ...]:
+    """The field layout of a point chunk, from its length (the current layout or an older one)."""
     n = len(data) // (TILE * TILE * 2)
-    for layout in (POINT_FIELDS, LEGACY_POINT_FIELDS):
+    for layout in layouts:
         if n == len(layout) and len(data) == n * TILE * TILE * 2:
             return layout
     raise ValueError(f"a point chunk of {len(data)} bytes matches no known layout")

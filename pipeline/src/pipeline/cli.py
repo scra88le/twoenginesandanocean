@@ -76,6 +76,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     upload.add_argument("--out", type=Path, required=True)
 
+    compress = sub.add_parser(
+        "compress-store",
+        help="one-off: store the point and series chunks already published gzip-compressed",
+    )
+    compress.add_argument(
+        "--store", default=store_default, help="file:///dir or s3://bucket[/prefix]"
+    )
+
+    checks = sub.add_parser(
+        "check-sources", help="ask the public catalogues what proposal v3's datasets are called"
+    )
+    checks.add_argument("--out", type=Path, default=Path("work/source-checks.md"))
+    checks.add_argument(
+        "--probe-era5",
+        action="store_true",
+        help="also make one real ERA5 request for the new inputs (needs the CDS key)",
+    )
+
     clim = sub.add_parser("climatology", help="fetch and publish the 1991-2020 climatology")
     clim.add_argument("--out", type=Path, required=True)
     clim.add_argument("--raw", type=Path, default=Path("raw"))
@@ -234,6 +252,35 @@ def _upload(args: argparse.Namespace) -> int:
     return 0
 
 
+def _compress_store(args: argparse.Namespace) -> int:
+    from .deploy import compress_store
+    from .store import open_store
+
+    if not _need_store(args):
+        return 2
+    result = compress_store(open_store(args.store), log=lambda msg: print(msg, flush=True))
+    print(f"{result.uploaded} uploaded, {result.skipped} unchanged")
+    return 0
+
+
+def _check_sources(args: argparse.Namespace) -> int:
+    from . import sources
+
+    era5 = None
+    if args.probe_era5:
+        from .fetch import client
+
+        def era5() -> list[str]:
+            return sources.probe_era5(client(), args.out.parent / "probe")
+
+    checks = sources.default_checks(sources.marine_describe(), sources.http_probe, era5)
+    report = sources.run_checks(sources.get_json, checks)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(report)
+    print(report)
+    return 0
+
+
 def _climatology(args: argparse.Namespace) -> int:
     from .climatology import build_climatology, chunks_done, fetch_chunks
     from .fetch import client
@@ -376,6 +423,10 @@ def main(argv: list[str] | None = None) -> int:
         return _daily(args)
     if args.command == "upload":
         return _upload(args)
+    if args.command == "compress-store":
+        return _compress_store(args)
+    if args.command == "check-sources":
+        return _check_sources(args)
     if args.command == "ocean":
         return _ocean(args)
     if args.command == "climatology":

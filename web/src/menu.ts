@@ -32,7 +32,12 @@ export function menuGroups(m: Manifest): MenuGroup[] {
   }
   // plain before advanced, keeping the order within each (a stable sort)
   for (const g of groups.values()) g.layers.sort((a, b) => Number(a.advanced) - Number(b.advanced));
-  return [...groups.values()].sort((a, b) => a.number - b.number);
+  // Groups follow where their first layer sits in the menu order, not their number (Engine three,
+  // group 6, sits between Water and Humans). Without a menu order every rank ties, and the
+  // number decides, as it always did.
+  const rank = (g: MenuGroup): number =>
+    Math.min(...g.layers.map((l) => m.layers[l.id]?.menu_order ?? 0));
+  return [...groups.values()].sort((a, b) => rank(a) - rank(b) || a.number - b.number);
 }
 
 export class LayerMenu {

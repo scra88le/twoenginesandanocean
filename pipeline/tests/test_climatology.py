@@ -290,6 +290,32 @@ def test_the_extra_requests_ask_for_str_and_the_winds():
     assert spec.filename == "clim_pressure_1991_1995.zip"
 
 
+def test_the_stress_part_asks_for_the_v3_inputs_from_the_surface_dataset():
+    spec = clim.chunk_request(1991, 1995, clim.STRESS)
+    assert spec.collection_id == "reanalysis-era5-single-levels-monthly-means"
+    assert "pressure_level" not in spec.request
+    assert sorted(spec.request["variable"]) == [
+        "eastward_turbulent_surface_stress",
+        "northward_turbulent_surface_stress",
+        "surface_solar_radiation_downwards",
+    ]
+    assert spec.filename == "clim_stress_1991_1995.zip"
+    assert clim.STRESS in clim.EXTRA_PARTS and clim.STRESS in clim.PARTS
+    assert clim._part_of("clim_stress_2016_2020.zip") == (clim.STRESS, 2016, 2020)
+
+
+def test_stress_sums_are_in_newtons_and_watts_with_no_sign_flip(tmp_path):
+    path = write_part(
+        tmp_path / "t.zip", clim.STRESS, tmp_path,
+        values={"ewss": 0.1 * 86400, "nsss": -0.05 * 86400, "ssrd": 250.0 * 86400},
+    )  # fmt: skip
+    sums = clim.monthly_sums(path, clim.STRESS)
+    assert set(sums.data_vars) == {"ewss", "nsss", "ssrd", "count"}
+    assert float(sums["ewss"][0, 100, 100]) == pytest.approx(0.1, rel=1e-5)
+    assert float(sums["nsss"][0, 100, 100]) == pytest.approx(-0.05, rel=1e-5)
+    assert float(sums["ssrd"][0, 100, 100]) == pytest.approx(250.0, rel=1e-5)
+
+
 def test_the_main_request_is_unchanged():
     # Existing keys are never re-fetched: the main request keeps its 12 variables and name.
     assert "pressure_level" not in clim.chunk_request(1991, 1995).request
@@ -343,10 +369,14 @@ def test_monthly_means_merge_the_parts_by_key(tmp_path):
     assert "lw_up" not in clim.monthly_means(tmp_path)
     write_part_sums(tmp_path, clim.SURFACE, str=55.0, u10=3.0)
     write_part_sums(tmp_path, clim.PRESSURE, u250=20.0)
+    assert clim.parts_done(tmp_path) == (clim.MAIN, clim.SURFACE, clim.PRESSURE)  # not stress yet
+    write_part_sums(tmp_path, clim.STRESS, ewss=0.1, ssrd=250.0)
     assert clim.parts_done(tmp_path) == clim.PARTS
     means = clim.monthly_means(tmp_path)
     assert float(means["lw_up"][5, 0, 0]) == pytest.approx(55.0)
     assert float(means["u250"][5, 0, 0]) == pytest.approx(20.0)
+    assert float(means["ewss"][5, 0, 0]) == pytest.approx(0.1)
+    assert float(means["ssrd"][5, 0, 0]) == pytest.approx(250.0)
     assert float(means["tsr"][5, 0, 0]) == pytest.approx(float(synthetic_tidy()["tsr"][0, 0]))
 
 

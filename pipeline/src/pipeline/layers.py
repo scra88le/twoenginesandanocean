@@ -37,7 +37,9 @@ class LayerSpec:
     default_mode: str | None = None
     advanced: bool = False  # technical layers sit under "More layers" in the menu (set below)
     menu_order: int = 0  # position in the menu, from MENU (set below)
-    kind: str | None = None  # the human layers: "flow" (W m-2), "stock" or "ratio"
+    # "flow" (W m-2), "stock" or "ratio" (the human layers); "carbon" (g C m-2 day-1, not
+    # energy: `co2_flux`, milestone 31, whose legend says so)
+    kind: str | None = None
 
 
 GROUPS = {
@@ -46,6 +48,7 @@ GROUPS = {
     3: "The ocean",
     4: "Water",
     5: "Humans",
+    6: "Engine three: life",  # proposal v3; the menu puts it between Water and Humans (MENU)
 }
 
 # One line under each group header in the menu.
@@ -55,6 +58,10 @@ GROUP_BLURBS = {
     3: "The ocean stores heat and carries part of the transport. ERA5's surface budget.",
     4: "Water carries heat up as vapour and gives it back as rain.",
     5: "Humanity's engine: free energy taken from the others, its useful work and waste heat.",
+    6: (
+        "Life turns sunlight into chemical free energy and spends it again: the third engine, "
+        "held back by the other two."
+    ),
 }
 
 # The menu order, plain layers before the technical ones of each group (F10). Layer IDs and
@@ -305,8 +312,12 @@ LAYERS: dict[str, LayerSpec] = {s.id: _complete(s) for s in _SPECS}
 NATURAL = tuple(i for i, s in LAYERS.items() if s.anomaly)
 HUMAN = tuple(i for i, s in LAYERS.items() if s.group == 5)
 # Layers added after the point chunks' first layout go after the readout extras, so an older
-# chunk is a prefix of a newer one and still reads (its missing fields are no data).
-LATE_POINT_LAYERS = ("human_work", "human_heat")
+# chunk is a prefix of a newer one and still reads (its missing fields are no data). One tuple
+# per generation, oldest first. A milestone that adds map layers appends a tuple here AND puts
+# the layers at the end of `_SPECS`: appending to `LAYERS` alone would put them before the
+# extras and break every chunk already published.
+LATE_POINT_GENERATIONS: tuple[tuple[str, ...], ...] = (("human_work", "human_heat"),)
+LATE_POINT_LAYERS = tuple(lid for generation in LATE_POINT_GENERATIONS for lid in generation)
 VECTOR = tuple(i for i, s in LAYERS.items() if s.uv_encode is not None)
 ANOMALY = tuple(i for i, s in LAYERS.items() if s.anomaly_encode is not None)
 

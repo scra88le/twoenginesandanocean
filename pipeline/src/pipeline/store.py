@@ -10,6 +10,7 @@ Credentials and the endpoint come from the usual AWS environment variables
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import mimetypes
 import os
@@ -35,6 +36,11 @@ class Store(Protocol):
 
     def put(self, key: str, src: Path) -> None: ...
 
+    def put_if_changed(self, key: str, src: Path, remote: ObjectInfo | None) -> bool:
+        """`put`, unless `remote` (the store's listing of `key`) already holds what `put` would
+        write. Returns whether it wrote."""
+        ...
+
     def delete(self, keys: Sequence[str]) -> None: ...
 
 
@@ -59,6 +65,25 @@ def content_type(key: str) -> str:
     if key.endswith(".bin"):
         return "application/octet-stream"
     return mimetypes.guess_type(key)[0] or "application/octet-stream"
+
+
+# Point and series chunks are stored gzip-compressed (about 0.6 of their size, measured
+# 2026-10-19, and far less where a land-only layer is masked) with `Content-Encoding: gzip`,
+# which browsers undo themselves. The object store has no compression of its own.
+GZIP_PREFIXES = ("points/", "series/", "clim/points/", "clim/series/", "clim/year/series/")
+
+
+def is_gzipped(key: str) -> bool:
+    return key.endswith(".bin") and key.startswith(GZIP_PREFIXES)
+
+
+def encode_body(key: str, data: bytes) -> tuple[bytes, str | None]:
+    """What the store keeps for `data` at `key`, and its Content-Encoding. The compressed form
+    has no timestamp, so the same data always gives the same bytes and an unchanged chunk
+    compares equal to what is already there."""
+    if not is_gzipped(key):
+        return data, None
+    return gzip.compress(data, compresslevel=6, mtime=0), "gzip"
 
 
 def file_md5(path: Path) -> str:
@@ -109,6 +134,12 @@ class LocalStore:
         tmp.write_bytes(src.read_bytes())
         os.replace(tmp, dest)  # a reader sees the old or the new object, never half of one
 
+    def put_if_changed(self, key: str, src: Path, remote: ObjectInfo | None) -> bool:
+        if remote is not None and remote.size == src.stat().st_size and remote.md5 == file_md5(src):
+            return False
+        self.put(key, src)
+        return True
+
     def delete(self, keys: Sequence[str]) -> None:
         for key in keys:
             path = self._path(key)
@@ -140,23 +171,42 @@ class S3Store:
 
     def get(self, key: str, dest: Path) -> bool:
         try:
-            body = self.client.get_object(Bucket=self.bucket, Key=self.prefix + key)["Body"]
+            response = self.client.get_object(Bucket=self.bucket, Key=self.prefix + key)
         except self.client.exceptions.NoSuchKey:
             return False
+        data = response["Body"].read()
+        if response.get("ContentEncoding") == "gzip":  # a compressed chunk: hand back the original
+            data = gzip.decompress(data)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".tmp")
-        tmp.write_bytes(body.read())
+        tmp.write_bytes(data)
         os.replace(tmp, dest)
         return True
 
-    def put(self, key: str, src: Path) -> None:
+    def _put_body(self, key: str, body: bytes, encoding: str | None) -> None:
+        extra = {"ContentEncoding": encoding} if encoding else {}
         self.client.put_object(
             Bucket=self.bucket,
             Key=self.prefix + key,
-            Body=src.read_bytes(),
+            Body=body,
             ContentType=content_type(key),
             CacheControl=cache_control(key),
+            **extra,
         )
+
+    def put(self, key: str, src: Path) -> None:
+        self._put_body(key, *encode_body(key, src.read_bytes()))
+
+    def put_if_changed(self, key: str, src: Path, remote: ObjectInfo | None) -> bool:
+        body, encoding = encode_body(key, src.read_bytes())
+        if (
+            remote is not None
+            and remote.size == len(body)
+            and remote.md5 == hashlib.md5(body, usedforsecurity=False).hexdigest()
+        ):
+            return False
+        self._put_body(key, body, encoding)
+        return True
 
     def delete(self, keys: Sequence[str]) -> None:
         for i in range(0, len(keys), 1000):  # the API takes at most 1000 keys at a time
