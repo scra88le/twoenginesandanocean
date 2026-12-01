@@ -154,17 +154,18 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
   are a third job, after the ocean job and never alongside it. The ADS takes **one queued request at a
   time** (two together were both rejected: "Maximum number queued requests for this dataset has
   been reached", read with the Check sources workflow's `inspect_cams` input, 2026-12-01), and a
-  10-day request took 6 minutes and the next was still queued after 19 (the first real run,
-  2026-12-01), so the job submits one (10 days, newest first), waits for it, and goes on to the
-  next, for at most 25 minutes on the schedule (`--wait-minutes`); one still queued then is kept in
-  `state/bio/pending.json` for the next run. **For the backfill, run the Daily build by hand with
-  `bio_wait` 90** (at most 120; the job's limit is 180 minutes), and again until no request is
-  waiting. Each day's 0.5° fluxes (production, respiration and the net exchange `bio_nee` is) are
+  request runs for under a minute but waits in the ADS's shared queue: 5 minutes, 3 h 44 minutes
+  and over 90 minutes in the three requests of 2026-12-01. So the job submits one request (30 days,
+  newest first), waits for it for at most 25 minutes on the schedule (`--wait-minutes`; the Daily
+  build's `bio_wait` input sets it by hand, at most 120, but a long wait is a gamble: one of 90
+  minutes found nothing), and a request still queued then is kept in `state/bio/pending.json` for
+  the next run, which collects it and submits the next. The scheduled runs do the work, one
+  request each at best; the window is about five requests, so expect days, not hours. Each day's 0.5° fluxes (production, respiration and the net exchange `bio_nee` is) are
   saved in `state/bio/v2/{date}.npz`; `state/bio/patched.json` marks the dates built with the
   current definition of the layers. Then it patches up to `bio_days` (15) published dates that lack a layer
   they could have, newest first, from the saved day and the date's own published `asr_sfc` and
-  `lh` (for the two ratios). A backfill of the window is about a dozen requests, so one run can
-  collect it and the rest is patching, 15 dates a run (or run the workflow by hand). A request the
+  `lh` (for the two ratios). Patching is 15 dates a run, so a date waits for its day to be
+  saved and for its turn. A request the
   ADS rejects for any other reason logs the ADS's words, halves the days per request
   (`state/bio/history.json`) and is not sent a third time; delete that file in the store to try
   again. A date whose world GPP is outside 60–300 TW is left without the layers and the run goes

@@ -395,12 +395,16 @@ def day_layers(
 # ---- asking the ADS without waiting ------------------------------------------------------
 
 CAMS_START = date(2024, 3, 1)  # the forecast archive's first day (docs/DECISIONS.md, 2026-11-30)
-CHUNK_DAYS = 10  # days per request: about 60 MB; cost is counted in fields (limit 10 000)
-# A one-day request ran for 30 s on an idle ADS (2026-11-30), but a 10-day one took 6 minutes
-# and the next was still queued after 19 (2026-12-01). The ADS allows one queued request at a
-# time, so a backfill of 100 days is ten requests in a row: the job waits for each, up to
-# `wait_s` in all (25 minutes on the schedule, `bio_wait` by hand), and keeps what is still
-# queued for the next run.
+# Days per request. A request is cheap to run (37 to 40 s for 10 days) but can wait in the ADS's
+# shared queue from 5 minutes to nearly 4 hours, and only one may be queued at a time
+# (docs/DECISIONS.md, 2026-12-01 and 2026-12-02), so what costs time is the NUMBER of requests,
+# not their size: 30 days is 6 fields a day = 180 of the limit of 10 000, and about 9 MB a day
+# (the probe: 8.8 MB for one day of the three fluxes), so about 270 MB. If the ADS rejects that
+# size for a reason other than its queue limit, `advance` halves it (state/bio/history.json).
+CHUNK_DAYS = 30
+# The job waits for the request it submitted, up to `wait_s` in all (25 minutes on the schedule,
+# `bio_wait` by hand), and keeps what is still queued for the next run: a wait is a gamble on
+# the queue, so the scheduled runs, which collect whatever has finished, do the real work.
 POLL_S = 30.0
 # Requests waiting at the ADS at once. ONE: with two submitted together, both were rejected with
 # "Maximum number queued requests for this dataset has been reached. Please configure your

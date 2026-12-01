@@ -698,3 +698,24 @@ Daily build 46637657384, on main after PR 9 (`793f481`), was the first run in wh
 The strip's "Biosphere power" item is a dash in the Year frame until the biosphere's Climate frames are published (it reads `global.bio_gpp` of `clim/zonal/year.json`, which `bio-climatology` writes). The live smoke test asserted that the whole Year-frame strip contains no dash, so it failed from the merge of PR 9 on, in the Site workflow and at the end of the Daily build (run 46637657384, whose `bio` job was green). The site was never broken: a dash is the designed "no data" display.
 
 The test now checks every item except `bio`, and checks `bio` too once the manifest's `clim.bio` exists: from then on a dash there means the pipeline left the numbers out of the Year frame's zonal file, which is a real defect. Checked locally against a production build serving the e2e fixtures: it failed before the change, passes with the item dashed and no `clim.bio`, fails (naming `bio`) with `clim.bio` and no numbers, and passes with the numbers. The deployed site could not be reached from here, so the first real check is the next Site or Daily run.
+
+
+## 2026-12-02: the ADS's queue, not its work, is what takes time (request size 30 days)
+
+This corrects two statements of mine that did not survive contact with the ADS: "about half a minute" (one idle probe, 2026-11-30) and "6 to over 19 minutes" (one request, 2026-12-01). The `inspect_cams` diagnostic (run 46697961849) gave each request's own timestamps:
+
+| Request | Created | Started | Finished | Waited | Ran |
+| --- | --- | --- | --- | --- | --- |
+| `ddf03e4f` (10 days, 2 variables) | 11:38:01 | 11:43:08 | 11:43:48 | 5 min | 40 s |
+| `42ad245c` (10 days, 2 variables) | 11:44:10 | 15:28:21 | 15:28:58 | **3 h 44 min** | 37 s |
+| `f88fc33f` (10 days, 3 variables) | 15:29:25 | not started | – | **over 90 min and still `accepted`** | – |
+
+The Daily build of 15:26 (`bio_wait` 90) waited the whole 90 minutes for `f88fc33f`, collected nothing, and ended red. The red was the other request: `42ad245c` was made before the `aco2nee` change, so its file had no `aco2nee`; it is gone from `pending.json` and the ten days (11-05 to 11-14) are asked for again. `f88fc33f` is in `pending.json` and the next run collects it if it has finished, and re-patches the ten dates of 2026-11-15 to 24 with `aco2nee`.
+
+**Decisions**
+
+- **A request is 30 days** (`bio.CHUNK_DAYS`, was 10). A request costs seconds of work and a queue wait of minutes to hours, and only one may be queued, so the time to fill the window is the number of requests times a queue wait: 30 days is about five requests for the window instead of thirteen. Size is not what the ADS limits: 30 days of three fluxes is 180 fields of 10 000 and about 270 MB (the probe: 8.8 MB a day). **Not checked:** that the ADS accepts a request of that size; if it rejects one for any reason but its queue limit, `advance` halves it down (`state/bio/history.json`), which costs one more queue wait.
+- **A long wait inside a run is not the way to backfill.** `bio_wait` stays (default 25, at most 120) but its text now says it is a gamble. The scheduled runs do the work: each collects what has finished and submits the next request, so at best one request a day; the window takes days.
+- **Not changed, for you to decide:** the Daily build could skip the wait altogether (`bio_wait` 0) and only collect and submit, since a wait that ends in nothing costs 25 minutes of a runner and holds the build's concurrency group for it.
+
+Statements corrected in `CLAUDE.md`, `DEPLOY.md`, `daily.yml` and the `bio.py` comments; the 2026-12-01 and Step 0 entries above are left as written, as a record of what was believed.

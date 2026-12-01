@@ -139,6 +139,17 @@ def test_a_long_run_is_cut_into_chunks_of_at_most_chunk_days_newest_first():
     assert all(c == sorted(c) for c in chunks)
 
 
+def test_a_request_is_30_days_because_the_queue_not_the_work_is_what_costs_time():
+    # 2026-12-01: 37-40 s to run a 10-day request, 5 min to 3 h 44 min to wait for its turn
+    assert bio.CHUNK_DAYS == 30
+    assert [len(c) for c in bio.plan_chunks(days(date(2026, 1, 1), 30))] == [30]
+    assert [len(c) for c in bio.plan_chunks(days(date(2026, 1, 1), 31))] == [30, 1]
+    window = bio.plan_chunks(days(date(2026, 1, 1), 125))
+    assert len(window) == 5 and window[0][-1] == date(2026, 5, 5)  # the newest 30 days first
+    # 30 days of three fluxes cost 180 of the ADS's 10 000 fields: the size limit is far off
+    assert 30 * 3 * 2 < 10_000
+
+
 def test_nothing_missing_plans_nothing():
     assert bio.plan_chunks([], chunk_days=10) == []
 

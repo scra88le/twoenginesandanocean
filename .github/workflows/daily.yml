@@ -13,9 +13,10 @@ name: Daily build
 # Then a third job, the land biosphere (pipeline.bio): CAMS gross primary production,
 # respiration and net ecosystem exchange from the Atmosphere Data Store for the published dates,
 # added to their layers, point chunks and series. The ADS takes one queued request at a time and
-# a 10-day request took 6 to over 19 minutes (2026-12-01), so the job waits for them one after
-# another, 25 minutes on the schedule and `bio_wait` by hand (--wait-minutes); a request still
-# queued then is remembered in the store (state/bio/pending.json) and collected on a later run.
+# request runs for under a minute but waits in the ADS's shared queue for 5 minutes to nearly 4
+# hours (2026-12-01), so the job waits for the one it submitted for 25 minutes on the schedule
+# and `bio_wait` by hand (--wait-minutes), and a request still queued then is remembered in the
+# store (state/bio/pending.json) and collected by a later run. Requests are 30 days each.
 # Each run patches at most 15 dates. A failure here leaves every date published without these
 # layers, never the other way round.
 # Skipped, with a notice, until the ADS secrets are set.
@@ -47,9 +48,10 @@ on:
         default: "15"
       bio_wait:
         description: >-
-          Minutes the biosphere job waits for the ADS, one request at a time. A 10-day request took
-          6 minutes to over 19 on 2026-12-01, so the 25 of the daily schedule collects one or two;
-          for the backfill of the window run this by hand with 90 (at most 120)
+          Minutes the biosphere job waits for the ADS, one request at a time. A request runs for
+          under a minute but waited from 5 minutes to 3 h 44 on 2026-12-01, so a long wait is a
+          gamble (one of 90 minutes found nothing): the scheduled runs collect what has finished.
+          At most 120
         default: "25"
 
 concurrency:
