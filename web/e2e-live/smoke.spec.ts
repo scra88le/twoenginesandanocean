@@ -67,12 +67,34 @@ test('the site opens in the Climate view with the annual mean, its zonal budget 
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('response', (r) => r.status() >= 400 && failed.push(`${r.status()} ${r.url()}`));
   const zonal = page.waitForResponse((r) => /clim\/zonal\/year\.json/.test(r.url()));
+  const manifestResponse = page.waitForResponse((r) => /manifest\.json/.test(r.url()));
   await page.goto('./?overview=0&particles=off');
   await expect(page.locator('body')).toHaveAttribute('data-ready', 'true', { timeout: 60_000 });
   await expect(page.locator('body')).toHaveAttribute('data-mode', 'climate');
   await expect(page.locator('.tb-date')).toHaveText('Annual mean');
   expect((await zonal).status()).toBe(200); // the strip and the overview read the Year frame's budget
-  await expect(page.locator('#strip')).not.toContainText('—', { timeout: 30_000 });
+  // Every item of the strip has a value. The one exception is "Biosphere power", which is a dash
+  // until the biosphere's Climate frames are published (the manifest's clim.bio): from then on a
+  // dash there means the pipeline left its numbers out of the Year frame's zonal file.
+  const manifest = (await (await manifestResponse).json()) as { clim?: { bio?: unknown } | null };
+  const biosphereFrames = !!manifest.clim?.bio;
+  const items = page.locator('#strip .es-item');
+  await expect(items).not.toHaveCount(0);
+  await expect
+    .poll(
+      () =>
+        items.evaluateAll(
+          (els, withBio) =>
+            els
+              .filter((e) => withBio || (e as HTMLElement).dataset.id !== 'bio')
+              .map((e) => ({ id: (e as HTMLElement).dataset.id, text: e.textContent ?? '' }))
+              .filter((e) => e.text.includes('—'))
+              .map((e) => e.id),
+          biosphereFrames,
+        ),
+      { timeout: 30_000, message: 'strip items still showing a dash' },
+    )
+    .toEqual([]);
   expect(failed, 'requests that failed').toEqual([]);
   expect(errors, 'page errors').toEqual([]);
 });
