@@ -18,6 +18,14 @@ export const READOUT_ROWS: { label: string; items: [string, string][] }[] = [
   { label: 'Split', items: [['lh', 'Latent heat, LE'], ['sh', 'Sensible heat, H'], ['evap_frac', 'Evaporative fraction, EF']] },
   { label: 'Output', items: [['diss_bl', 'Friction near the ground, BL dissipation'], ['wind100', 'Wind at 100 m']] },
   { label: 'Water', items: [['precip', 'Precipitation'], ['p_lift', 'Power lifting water, P_lift']] },
+  {
+    label: 'Engine three',
+    items: [
+      ['bio_gpp', 'Biosphere power, GPP'],
+      ['bio_reco', 'Free energy used up by respiration'],
+      ['bio_nee', 'Charging the chemical battery, GPP − respiration'],
+    ],
+  },
   { label: 'Humans', items: [['human_q', 'Human energy use, q_human'], ['human_ratio', 'Human ÷ natural, r_H']] },
 ];
 
@@ -42,10 +50,23 @@ function fieldInfo(m: Manifest, id: string): FieldInfo | null {
   return extra ? { units: extra.units, encode: extra.encode, mask: id === 'j_opt' ? (m.layers.g_max?.info.mask ?? null) : null } : null;
 }
 
+/** The own Climate period of a row's layers (human and biosphere layers), if it has one. */
+function periodOf(m: Manifest, ids: string[]): { period?: string } {
+  const label = ids.map((id) => m.layers[id]?.climate_label).find((l) => !!l);
+  return label ? { period: label } : {};
+}
+
 /** Text for every quantity in the table, from the codes at one cell. */
-export function readoutItems(m: Manifest, codes: Map<string, number>): { label: string; items: ReadoutItem[] }[] {
+export interface ReadoutRow {
+  label: string;
+  period?: string; // Climate mode: the row's own period, when it is not 1991–2020 ("CAMS 2025–2026")
+  items: ReadoutItem[];
+}
+
+export function readoutItems(m: Manifest, codes: Map<string, number>, climate = false): ReadoutRow[] {
   return READOUT_ROWS.map(({ label, items }) => ({
     label,
+    ...(climate ? periodOf(m, items.map(([id]) => id)) : {}),
     items: items.map(([id, name]) => {
       const info = fieldInfo(m, id);
       const code = codes.get(id);
@@ -91,6 +112,16 @@ export function climAtCell(buf: ArrayBuffer, tile: number, k: number, enc: Encod
     const c = view.getUint16((m * tile * tile + k) * 2, true);
     return c >= FIRST_VALID ? decodeValue(c, enc) : null;
   });
+}
+
+/**
+ * The title of the 12-month chart: "…, 1991–2020 monthly means" for the natural layers, and the
+ * layer's own period for the human and biosphere layers ("CAMS 2025–2026, typical months"),
+ * whose Climate frames are not a 1991–2020 mean.
+ */
+export function climateChartTitle(meta: Pick<LayerMeta, 'title' | 'units' | 'climate_label'>, period: string): string {
+  const what = meta.climate_label ? `${meta.climate_label}, typical months` : `${period.replace('-', '–')} monthly means`;
+  return `${meta.title} (${prettyUnits(meta.units)}), ${what}`;
 }
 
 /** "39.75° N, 0.25° E" for a cell centre. */
@@ -158,7 +189,7 @@ export class ReadoutPanel {
     renderFlow(this.flow, f);
   }
 
-  showTable(rows: { label: string; items: ReadoutItem[] }[] | string): void {
+  showTable(rows: ReadoutRow[] | string): void {
     this.table.innerHTML = '';
     if (typeof rows === 'string') {
       const tr = this.table.insertRow();
@@ -173,6 +204,12 @@ export class ReadoutPanel {
       const th = document.createElement('th');
       th.scope = 'row';
       th.textContent = row.label;
+      if (row.period) {
+        const period = document.createElement('div');
+        period.className = 'ro-period';
+        period.textContent = row.period;
+        th.append(period);
+      }
       tr.append(th);
       const td = tr.insertCell();
       for (const item of row.items) {
@@ -245,7 +282,7 @@ export class ReadoutPanel {
     const xs = Array.from({ length: 12 }, (_, k) => k + 1);
     const marker = byMonth.map((y, k) => (k + 1 === month ? y : null));
     const valid = byMonth.filter((y) => y !== null);
-    this.chartTitle.textContent = `${meta.title} (${prettyUnits(meta.units)}), ${period.replace('-', '–')} monthly means`;
+    this.chartTitle.textContent = climateChartTitle(meta, period);
     this.chartNote.textContent = valid.length ? 'One value per calendar month.' : 'No values here (masked or no data).';
     const axis = { stroke: '#a3a9b4', grid: { stroke: 'rgba(255,255,255,0.06)' }, ticks: { stroke: 'rgba(255,255,255,0.1)' } };
     const opts: uPlot.Options = {

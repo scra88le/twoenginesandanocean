@@ -82,6 +82,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-dates", type=int, default=None, help="dates to patch in this run (default 15)"
     )
     bio_p.add_argument(
+        "--wait-minutes",
+        type=float,
+        default=25.0,
+        help="minutes to wait for the ADS's requests, one at a time, before leaving what is "
+        "still queued for the next run (default 25; 0 never waits)",
+    )
+    bio_p.add_argument(
         "--basis",
         choices=("co2", "carbon"),
         default=None,
@@ -97,6 +104,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     bio_p.add_argument("--out", type=Path, default=Path("out"))
     bio_p.add_argument("--work", type=Path, default=Path("work"))
+
+    bioclim_p = sub.add_parser(
+        "bio-climatology",
+        help="one-off, resumable: typical months of the CAMS record for the five biosphere "
+        "layers (needs ADSAPI_URL, ADSAPI_KEY and the CDS key)",
+    )
+    bioclim_p.add_argument(
+        "--store", default=store_default, help="state from and publish to this store"
+    )
+    bioclim_p.add_argument(
+        "--wait-minutes",
+        type=float,
+        default=60.0,
+        help="minutes to wait for the ADS's requests, one month at a time (default 60; "
+        "ERA5 is never waited for: run again later)",
+    )
+    bioclim_p.add_argument(
+        "--basis", choices=("co2", "carbon"), default=None, help="as for `bio`"
+    )
+    bioclim_p.add_argument(
+        "--force", action="store_true", help="build the frames even if they are up to date"
+    )
+    bioclim_p.add_argument("--out", type=Path, default=Path("out"))
+    bioclim_p.add_argument("--work", type=Path, default=Path("work"))
 
     upload = sub.add_parser("upload", help="publish a local data root to a store")
     upload.add_argument(
@@ -125,6 +156,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--probe-cams",
         action="store_true",
         help="also make one real CAMS request for one forecast day (needs ADSAPI_URL, ADSAPI_KEY)",
+    )
+    checks.add_argument(
+        "--inspect-cams",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="REQUEST_IDS",
+        help="read the ADS's side of the bio job's requests: comma-separated request IDs, or "
+        "none for the account's newest jobs; their status, reason and the cost estimate of "
+        "requests of 1, 2, 5 and 10 days (needs ADSAPI_URL, ADSAPI_KEY)",
     )
     checks.add_argument(
         "--probe-cams-wait",
@@ -292,7 +333,7 @@ def _bio(args: argparse.Namespace) -> int:
         open_store(args.store), args.out, args.work,
         None if args.rebuild else bio.client(),
         args.max_dates if args.max_dates is not None else bio.MAX_DATES,
-        args.basis, args.force, log,
+        args.basis, args.force, log, wait_s=args.wait_minutes * 60,
     )  # fmt: skip
     print(f"bio: patched {len(run.patched)} dates, skipped {len(run.skipped)}")
     for day, why in run.skipped.items():
@@ -301,6 +342,30 @@ def _bio(args: argparse.Namespace) -> int:
     for key, why in failed.items():
         print(f"::error::bio request {key}: {why}", file=sys.stderr)
     return 1 if run.skipped or failed else 0
+
+
+def _bio_climatology(args: argparse.Namespace) -> int:
+    from . import bio, bioclim
+    from .fetch import client as cds_client
+    from .store import open_store
+
+    if not args.store:
+        print("bio-climatology needs a store: pass --store or set STORE_URL", file=sys.stderr)
+        return 2
+    log = lambda msg: print(msg, flush=True)  # noqa: E731
+    run = bioclim.run_bio_climatology(
+        open_store(args.store), args.out, args.work, bio.client(), cds_client(),
+        args.basis, args.force, args.wait_minutes * 60, log=log,
+    )  # fmt: skip
+    failed = {**(run.cams.failed if run.cams else {}), **(run.era5.failed if run.era5 else {})}
+    for key, why in failed.items():
+        print(f"::error::bio-climatology {key}: {why}", file=sys.stderr)
+    if run.waiting_for:
+        print(f"bio-climatology: not finished, {len(run.waiting_for)} month(s) still to come: "
+              "run it again", flush=True)  # fmt: skip
+    else:
+        print("bio-climatology: frames are up to date", flush=True)
+    return 1 if failed else 0
 
 
 def _upload(args: argparse.Namespace) -> int:
@@ -354,9 +419,18 @@ def _check_sources(args: argparse.Namespace) -> int:
                 ),
             ]
 
+    inspect = None
+    if args.inspect_cams is not None:
+        from . import bio
+
+        def inspect() -> list[str]:
+            ids = [x.strip() for x in args.inspect_cams.split(",") if x.strip()]
+            return sources.inspect_cams(bio.client(), ids)
+
     checks = sources.default_checks(
-        sources.marine_describe(), sources.http_probe, era5, sources.marine_search(), cams
-    )
+        sources.marine_describe(), sources.http_probe, era5, sources.marine_search(), cams,
+        inspect,
+    )  # fmt: skip
     report = sources.run_checks(sources.get_json, checks)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(report)
@@ -514,6 +588,8 @@ def main(argv: list[str] | None = None) -> int:
         return _ocean(args)
     if args.command == "bio":
         return _bio(args)
+    if args.command == "bio-climatology":
+        return _bio_climatology(args)
     if args.command == "climatology":
         return _climatology(args)
     if args.command == "human-static":

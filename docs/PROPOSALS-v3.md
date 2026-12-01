@@ -317,6 +317,8 @@ Show "Three engines and an ocean" as the site title once milestones 28–31 are 
 | Climate frames, food webs, `co2_flux`, `bio_tau` | < 100 MB | |
 | **Total added** | **about 1.1 GB now, about 4.5 GB at 365 days** | Measure after milestone 28 and correct this table |
 
+**Status after milestone 29 (2026-12-01, by arithmetic: the `bio` job has not yet run to completion, so nothing here is measured).** Five of the ten layers exist (`bio_gpp`, `bio_reco`, `bio_nee`, `bio_eff`, `bio_wue`); at 365 days they add 5 × 648 = 3 240 series chunks a day and 648 extra point-chunk writes (the job patches the chunks the ERA5 build wrote), about 117 000 writes a month. The PNG sizes, the series bytes and the point writes are in the job's `wrote {...}` log line; the figures above stay as estimates until it has been read. The Climate frames are 13 frames × 5 layers of PNGs and 13 × 648 point chunks patched, once, plus 2 × 5 × 648 series: about 15 000 writes, one-off, and a few tens of MB in the state folder (`state/bio/clim/`, 33 months of two 0.5° fields).
+
 **The existing data is the bigger problem.** At 90 days the bucket held about 3 GB. Growing to 365 days roughly quadruples that, to about 12 GB, before anything in this proposal is added. That is over R2's 10 GB free tier. Decide this before milestone 28, not as part of it. Options:
 
 - Serve point and series chunks gzip-encoded (about 0.6 of their size, measured 2026-10-19).
@@ -324,15 +326,15 @@ Show "Three engines and an ocean" as the site title once milestones 28–31 are 
 - Accept a few dollars a month above the free tier.
 
 Record the decision in `docs/DECISIONS.md`.
-| Writes | the series rebuild grows from 27 to 37 layers × 648 tiles ≈ 24 000 objects a day, about 720 000 a month | **Close to R2's free tier of 1 million Class A operations a month**, with fields and points on top |
+**Writes.** The series rebuild grows from 27 to 37 layers × 648 tiles ≈ 24 000 objects a day, about 720 000 a month: **close to R2's free tier of 1 million Class A operations a month**, with fields and points on top. By the count in `docs/DECISIONS.md` (2026-12-01) the month is about 663 000 with the five biosphere layers and about 760 000 with all ten v3 layers.
 
-Mitigation, decided before milestone 29 lands:
+Mitigation, decided with milestone 29:
 
 - (a) Rebuild series only for layers whose data changed.
 - (b) Pack several layers per series chunk.
 - (c) Leave the advanced ratios (`bio_eff`, `bio_wue`) out of the series and compute their chart from the point chunk's inputs in the pipeline.
 
-Default: (a), then measure.
+Decided 2026-12-01 (provisionally, by arithmetic): none of the three yet; (a) does nothing; apply (c), then (b), only if a month's measured writes pass 800 000.
 
 ## Milestones
 

@@ -29,6 +29,14 @@ export interface ZonalGlobal {
   diss_bl: number;
   diss_bl_pct: number;
   g_max_two_box?: number; // Year frame only
+  // Written by the `bio` job (and the bio climatology), absent where a frame or date has no
+  // biosphere layers: world GPP as a whole-Earth mean and in TW, and human primary power in TW
+  // and as a per cent of GPP (absent where the date has no human layers).
+  bio_gpp?: number;
+  bio_gpp_tw?: number;
+  human_tw?: number;
+  human_share_pct?: number;
+  bio_period?: string; // Climate frames: "CAMS 2025–2026", the period the biosphere item averages
   // Year frame only, for the overview infographic (docs/PROPOSALS-v2.md F13). Each is absent if
   // the pipeline didn't have the field (`lw_up` and `asr_atm` need the `str` climatology).
   asr_sfc?: number;
@@ -232,6 +240,16 @@ export function stripItems(z: Zonal | null, frame: Frame | null): StripItem[] {
     items.push({ id: 'twobox', label: 'Max power, two-box', symbol: 'G_max', value: val(g?.g_max_two_box, 'W m⁻²', (v) => v.toFixed(2)),
       layer: null, formula: 'G_max = (R_s,t − R_s,p)² / (16 b T_s,t): Kleidon’s two-box maximum power for the annual mean.' });
   }
+  // The biosphere's power and humanity's share of it: both computed by the pipeline.
+  const share = g?.human_share_pct === undefined ? '' : ` · humans ≈ ${f0(g.human_share_pct)} % of it`;
+  items.push({
+    id: 'bio', label: 'Biosphere power', symbol: g?.bio_period ? `⟨GPP⟩ · ${g.bio_period}` : '⟨GPP⟩', layer: 'bio_gpp',
+    value: g?.bio_gpp === undefined || g.bio_gpp_tw === undefined
+      ? '—'
+      : `${g.bio_gpp.toFixed(2)} W m⁻² (${f0(g.bio_gpp_tw)} TW)${share}`,
+    formula: 'Gross primary production of the land (CAMS), as free energy, averaged over the whole Earth and as a world total; ' +
+      'the share is human primary power over it. Land only: the ocean’s production is not counted yet.',
+  });
   items.push({
     id: 'diss', label: 'Motion lost to friction near the ground', symbol: '⟨D_BL⟩',
     value: g ? `${g.diss_bl.toFixed(2)} W m⁻² (${g.diss_bl_pct.toFixed(1)} % of sunlight absorbed)` : '—',

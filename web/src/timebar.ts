@@ -19,10 +19,17 @@ const MONTHS = FRAMES.length - 1; // the slider covers the months; Year has its 
 
 export type Kind = 'dates' | 'frames';
 
+/** What the time bar says about its frames or dates. */
+export function timebarNote(frames: boolean, label: string | null): string {
+  if (!frames) return 'ERA5, about 6 days behind real time';
+  return label ? `${label}, typical months` : '1991–2020 monthly means, ERA5';
+}
+
 export class TimeBar {
   private index: number;
   private frame: Frame;
   private kind: Kind = 'dates';
+  private climateLabel: string | null = null;
   private playing = false;
   private readonly range: HTMLInputElement;
   private readonly label: HTMLElement;
@@ -95,8 +102,19 @@ export class TimeBar {
     this.range.disabled = !frames && this.dates.length < 2;
     this.range.setAttribute('aria-label', frames ? 'Month' : 'Date');
     this.root.querySelectorAll('.tb-step').forEach((b, k) => b.setAttribute('aria-label', frames ? (k ? 'Next month' : 'Previous month') : (k ? 'Next day' : 'Previous day')));
-    this.note.textContent = frames ? '1991–2020 monthly means, ERA5' : 'ERA5, about 6 days behind real time';
+    this.updateNote();
     this.render();
+  }
+
+  /** The active layer's own Climate period, if it has one (human and biosphere layers). */
+  setClimateLabel(label: string | null): void {
+    if (label === this.climateLabel) return;
+    this.climateLabel = label;
+    this.updateNote();
+  }
+
+  private updateNote(): void {
+    this.note.textContent = timebarNote(this.kind === 'frames', this.climateLabel);
   }
 
   /** Move to a date or frame from outside (URL, tour) without firing the callbacks. */

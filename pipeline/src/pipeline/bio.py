@@ -12,6 +12,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -239,7 +240,11 @@ def load_saved(path: Path) -> dict[str, np.ndarray]:
 
 # Whether the source's fluxes are CO2 mass or carbon mass: CO2 (docs/DECISIONS.md, 2026-11-30)
 MASS_BASIS = "co2"
-BIO_LAYERS = ("bio_gpp", "bio_reco", "bio_nee")
+CAMS_LAYERS = ("bio_gpp", "bio_reco", "bio_nee")  # from the saved CAMS fluxes alone
+# plus the two ratios, built when the day's published `asr_sfc` and `lh` are there (milestone 29)
+OCEAN_SHAPE = (360, 720)
+BIO_LAYERS = (*CAMS_LAYERS, "bio_eff", "bio_wue")
+RATIO_INPUTS = ("asr_sfc", "lh")  # published layers `bio_eff` and `bio_wue` are divided by
 
 
 class BioValidationError(ValueError):
@@ -277,9 +282,14 @@ def day_layers(
     ocean: np.ndarray,
     basis: str | None = None,
     check: bool = True,
+    asr_sfc: np.ndarray | None = None,
+    le: np.ndarray | None = None,
 ) -> BioDay:
     """A day's `bio_gpp`, `bio_reco` and `bio_nee` codes from its saved fluxes (kg m-2 s-1,
     positive, on the 0.5 degree grid), the ocean mask (True = ocean) and the mass basis.
+
+    With the day's absorbed sunlight `asr_sfc` and latent heat flux `le` (W m-2, NaN where the
+    published map has no value) it also builds `bio_eff` and `bio_wue`: the same GPP over each.
 
     World GPP must be within `derived.BIO_RANGE_TW`, else `BioValidationError` says why: a
     non-positive total points at `SOURCE_SIGN`, and a total that would be in range under the
@@ -288,6 +298,10 @@ def day_layers(
     from .encode import quantise
     from .layers import LAYERS
 
+    if (asr_sfc is None) != (le is None):
+        raise ValueError("asr_sfc and le go together: pass both or neither")
+    if asr_sfc is not None and (np.shape(asr_sfc) != np.shape(le) or np.shape(le) != OCEAN_SHAPE):
+        raise ValueError(f"asr_sfc and le must have shape {OCEAN_SHAPE}")
     basis = basis or mass_basis()
     gpp = derived.carbon_power_from_mass_flux(fields["gpp"], basis)
     reco = derived.carbon_power_from_mass_flux(fields["reco"], basis)
@@ -321,11 +335,22 @@ def day_layers(
                 f"world GPP {total:.1f} TW is outside {lo:.0f}-{hi:.0f} TW{hint}"
             )
 
+    built = dict(zip(CAMS_LAYERS, (gpp, reco, nee), strict=True))
+    masks = {lid: ocean for lid in built}
+    if asr_sfc is not None:
+        for lid, given, ratio in (
+            ("bio_eff", np.asarray(asr_sfc, dtype="float64"), derived.photosynthetic_efficiency),
+            ("bio_wue", np.asarray(le, dtype="float64"), derived.free_energy_per_evaporation),
+        ):
+            values, masked = ratio(gpp, given)
+            built[lid] = values
+            # too little sunlight or latent heat is masked; a value the map lacks is no data
+            masks[lid] = ocean | (masked & np.isfinite(given))
     codes = {}
-    for lid, values in zip(BIO_LAYERS, (gpp, reco, nee), strict=True):
+    for lid, values in built.items():
         spec = LAYERS[lid]
-        codes[lid], clipped = quantise(values, ocean, *spec.encode, step=spec.resolution)
-        land = values[~ocean & np.isfinite(values)]
+        codes[lid], clipped = quantise(values, masks[lid], *spec.encode, step=spec.resolution)
+        land = values[~masks[lid] & np.isfinite(values)]
         stats[lid] = {
             "min": float(land.min()) if land.size else None,
             "max": float(land.max()) if land.size else None,
@@ -341,8 +366,21 @@ def day_layers(
 
 CAMS_START = date(2024, 3, 1)  # the forecast archive's first day (docs/DECISIONS.md, 2026-11-30)
 CHUNK_DAYS = 10  # days per request: about 60 MB; cost is counted in fields (limit 10 000)
-MAX_QUEUED = 2  # requests waiting at the ADS at once, as for the CDS (`fetch.MAX_QUEUED`)
+# A request takes about half a minute to run (a one-day request: 30 s, 2026-11-30). The ADS
+# allows one queued request at a time, so a backfill of 100 days is ten requests in a row:
+# the job waits for each, up to `wait_s` in all, instead of taking ten daily runs.
+POLL_S = 30.0
+# Requests waiting at the ADS at once. ONE: with two submitted together, both were rejected with
+# "Maximum number queued requests for this dataset has been reached. Please configure your
+# scripts to request data sequentially" (run 46614446034, read with `inspect_cams`,
+# docs/DECISIONS.md 2026-12-01). The CDS takes two (`fetch.MAX_QUEUED`); the ADS does not.
+MAX_QUEUED = 1
 _FAILED = {"failed", "rejected", "dismissed"}
+# An identical request the ADS has rejected is not submitted a third time: its days are left
+# alone until someone deletes `state/bio/history.json` (docs/DECISIONS.md, 2026-12-01).
+REJECTION_LIMIT = 2
+_QUEUE_LIMIT = re.compile(r"queued requests|sequentially", re.IGNORECASE)
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
 def plan_chunks(missing: list[date], chunk_days: int = CHUNK_DAYS) -> list[list[date]]:
@@ -359,6 +397,49 @@ def plan_chunks(missing: list[date], chunk_days: int = CHUNK_DAYS) -> list[list[
         else:
             chunks.append([day])
     return chunks
+
+
+def failure_reason(remote, max_chars: int = 600) -> str:
+    """Why the ADS failed or rejected a request, in its own words, for the run's log.
+
+    The client raises the job's error (title, traceback, detail) when the results of a failed
+    job are asked for; the job's own log lines are added. Each part is optional: a reason that
+    cannot be read says so instead of raising. The log is public, so anything that looks like an
+    e-mail address is removed."""
+    parts: list[str] = []
+    try:
+        _ = remote.results_ready  # a property: raises the job's error when it failed
+    except Exception as e:  # noqa: BLE001 - the server's explanation is the whole point
+        parts.append(str(e).strip() or type(e).__name__)
+    try:
+        logs = (remote.json.get("metadata") or {}).get("log") or []
+        lines = [str(m[-1]).strip() for m in sorted(logs)[-4:] if m]
+        parts.extend(line for line in lines if line and line not in parts)
+    except Exception:  # noqa: BLE001 - informative only
+        pass
+    text = " | ".join(" ".join(p.split()) for p in parts) or "no reason given by the ADS"
+    return _EMAIL.sub("<email>", text)[:max_chars]
+
+
+def _load_history(state: Path) -> dict:
+    path = state / "history.json"
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except ValueError:
+        data = {}
+    data.setdefault("rejected", {})
+    return data
+
+
+def _save_history(state: Path, history: dict) -> None:
+    tmp = state / "history.json.tmp"
+    tmp.write_text(json.dumps(history, indent=1, sort_keys=True))
+    os.replace(tmp, state / "history.json")
+
+
+def _chunk_key(days: list[date] | list[str]) -> str:
+    ordered = sorted(str(d) for d in days)
+    return f"{ordered[0]}..{ordered[-1]}"
 
 
 @dataclass
@@ -412,23 +493,29 @@ def advance(
     newest first, while fewer than `max_queued` are waiting. The pending requests are in
     `state/pending.json`, rewritten after every change, so a run that is killed after
     submitting still leaves their IDs. A request that is still waiting is left for a later run.
+
+    A failed or rejected request records the ADS's reason in the result and in
+    `state/history.json`, and halves the number of days per request from then on (down to
+    one); an identical request rejected `REJECTION_LIMIT` times is not submitted again.
     """
     state.mkdir(parents=True, exist_ok=True)
     raw = state / "raw"
     raw.mkdir(exist_ok=True)
     pending = _load_pending(state)
+    history = _load_history(state)
     result = FetchResult()
 
     for rid in list(pending):
         try:
-            status = client.get_remote(rid).status
+            remote = client.get_remote(rid)
+            status = remote.status
         except Exception as e:  # noqa: BLE001 - a transient error: look again next run
             log(f"bio {rid}: status not read: {type(e).__name__}: {e}")
             continue
         if status == "successful":
             path = raw / f"{rid}.nc"
             try:
-                client.get_remote(rid).download(str(path))
+                remote.download(str(path))
                 result.saved += reduce_chunk(path, state)
             except Exception as e:  # noqa: BLE001 - expired or unreadable: ask for it again
                 result.failed[rid] = f"{type(e).__name__}: {e}"
@@ -440,28 +527,55 @@ def advance(
             del pending[rid]
             _save_pending(state, pending)
         elif status in _FAILED:
-            result.failed[rid] = f"request {status}"
-            log(f"bio {rid}: {status}")
+            asked = pending[rid]["days"]
+            reason = failure_reason(remote)
+            log(f"bio {rid}: {status}: {reason}")
+            if _QUEUE_LIMIT.search(reason):
+                # another request of ours (or the account's) was still queued: not the request's
+                # fault, so it is asked for again unchanged, and the run is not red for it
+                log(f"bio {rid}: the ADS's queue limit; asking for the same days again")
+            else:
+                result.failed[rid] = (
+                    f"request {status} ({_chunk_key(asked)}, {len(asked)} days): {reason}"
+                )
+                # the cause is probably the size: ask for half as many days next time
+                entry = history["rejected"].setdefault(_chunk_key(asked), {"n": 0})
+                entry.update(n=entry["n"] + 1, status=status, reason=reason[:300])
+                if len(asked) > 1:
+                    history["chunk_days"] = min(
+                        history.get("chunk_days", chunk_days), len(asked) // 2
+                    )
+                _save_history(state, history)
             del pending[rid]
             _save_pending(state, pending)
 
     saved_days = {date.fromisoformat(p.stem) for p in state.glob("*.npz")} | (have or set())
     covered = {date.fromisoformat(d) for job in pending.values() for d in job["days"]}
     missing = [d for d in wanted if d >= CAMS_START and d not in saved_days | covered]
-    for chunk in plan_chunks(missing, chunk_days):
+    size = max(1, min(chunk_days, history.get("chunk_days", chunk_days)))
+    for chunk in plan_chunks(missing, size):
         if len(pending) >= max_queued:
             break
+        key = _chunk_key(chunk)
+        tried = history["rejected"].get(key, {})
+        if tried.get("n", 0) >= REJECTION_LIMIT:
+            result.failed[key] = (
+                f"given up: the ADS rejected this request {tried['n']} times "
+                f"({tried.get('status', 'rejected')}: {tried.get('reason', 'no reason')}); "
+                "delete state/bio/history.json in the store to try again"
+            )
+            log(f"bio {key}: {result.failed[key]}")
+            continue
         try:
             remote = client.submit(ADS_COLLECTION, build_request(chunk))
         except Exception as e:  # noqa: BLE001 - the cause is probably shared: stop for this run
-            key = f"{chunk[0]}..{chunk[-1]}"
             result.failed[key] = f"{type(e).__name__}: {e}"
             log(f"bio {key}: not submitted: {result.failed[key]}")
             break
         pending[remote.request_id] = {"days": [d.isoformat() for d in chunk]}
         _save_pending(state, pending)
         result.submitted.append(remote.request_id)
-        log(f"bio {remote.request_id}: submitted {chunk[0]}..{chunk[-1]}")
+        log(f"bio {remote.request_id}: submitted {chunk[0]}..{chunk[-1]} ({len(chunk)} days)")
     _save_pending(state, pending)
     result.pending = {rid: job["days"] for rid, job in pending.items()}
     return result
@@ -480,14 +594,91 @@ def _put(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _prepare(out: Path, work: Path, day: str, basis: str | None) -> BioDay:
-    """The day's layers from its saved fluxes and the published land-sea mask (g_max.png);
+def ratio_inputs(out: Path, day: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """The day's published `asr_sfc` and `lh` decoded to W m-2 (NaN where the map has no value
+    or is masked), or None if either PNG is not in the data root. The decoding error is far
+    below the 10 W m-2 thresholds the ratios are masked at."""
+    from .encode import decode, png_to_ints
+    from .layers import LAYERS
+
+    arrays = []
+    for lid in RATIO_INPUTS:
+        path = out / "fields" / day / f"{lid}.png"
+        if not path.is_file():
+            return None
+        spec = LAYERS[lid]
+        codes = png_to_ints(path.read_bytes())
+        arrays.append(decode(codes, *spec.encode, spec.log, spec.resolution))
+    return arrays[0], arrays[1]
+
+
+def human_world_tw(png: Path) -> float | None:
+    """World human primary power in TW from a published `human_q` map (a log-packed layer: a
+    cell at the floor, which is how "below 0.001 W m-2, including none" is stored, counts as
+    none), or None if the map is not there."""
+    from .encode import FIRST_VALID, decode, png_to_ints
+    from .layers import LAYERS
+
+    if not png.is_file():
+        return None
+    spec = LAYERS["human_q"]
+    codes = png_to_ints(png.read_bytes())
+    watts = decode(codes, *spec.encode, spec.log, spec.resolution)
+    return float(_derived().world_power_tw(np.where(codes == FIRST_VALID, 0.0, watts)))
+
+
+def _derived():
+    from . import derived
+
+    return derived
+
+
+def patch_zonal(
+    path: Path, gpp_tw: float, human_tw: float | None, period: str | None = None
+) -> bool:
+    """Add the biosphere's numbers to a frame's or date's zonal JSON (`zonal/{date}.json`,
+    `clim/zonal/{frame}.json`), under `global`: `bio_gpp_tw` (world GPP, TW), `bio_gpp` (the
+    same as a mean over the whole Earth, W m-2) and, if human power is known, `human_tw` and
+    `human_share_pct` (human primary power as a per cent of GPP). A Climate frame also gets
+    `bio_period` ("CAMS 2025–2026"): its other global means are 1991-2020 ERA5, and the strip
+    must not suggest the biosphere's are. The strip only displays all of this.
+    False if the file is not there; the rest of the file is kept as it is."""
+    from . import derived
+
+    if not path.is_file():
+        return False
+    z = json.loads(path.read_text())
+    g = z.setdefault("global", {})
+    g["bio_gpp_tw"] = round(float(gpp_tw), 3)
+    g["bio_gpp"] = round(derived.earth_mean_from_tw(gpp_tw), 4)
+    for k in ("human_tw", "human_share_pct", "bio_period"):
+        g.pop(k, None)  # a stale share must not outlive the numbers it came from
+    if period:
+        g["bio_period"] = period
+    share = None if human_tw is None else derived.share_pct(human_tw, gpp_tw)
+    if share is not None:
+        g["human_tw"] = round(float(human_tw), 3)
+        g["human_share_pct"] = round(share, 2)
+    _put(path, json.dumps(z, separators=(",", ":")).encode())
+    return True
+
+
+def _prepare(
+    out: Path, work: Path, day: str, basis: str | None, ratios: bool = True
+) -> BioDay:
+    """The day's layers from its saved fluxes, the published land-sea mask (g_max.png) and,
+    if they are in the data root and `ratios` is set, its published sunlight and latent heat;
     `BioValidationError` if the day fails its checks."""
     g_max = out / "fields" / day / "g_max.png"
     if not g_max.is_file():
         raise BioValidationError("no g_max.png (the land-sea mask) for the date")
     saved = work / "bio" / f"{day}.npz"
-    return day_layers(load_saved(saved), ocean_mask_from_png(g_max.read_bytes()), basis)
+    given = ratio_inputs(out, day) if ratios else None
+    asr_sfc, le = given if given is not None else (None, None)
+    return day_layers(
+        load_saved(saved), ocean_mask_from_png(g_max.read_bytes()), basis,
+        asr_sfc=asr_sfc, le=le,
+    )  # fmt: skip
 
 
 def apply_to_out(
@@ -525,20 +716,35 @@ def apply_to_out(
         for lid, codes in built.codes.items():
             _put(out / "fields" / day / f"{lid}.png", scalar_png(codes))
         patch_point_fields(points, built.codes)
+        if not patch_zonal(
+            out / "zonal" / f"{day}.json",
+            built.stats["world_gpp_tw"],
+            human_world_tw(out / "fields" / day / "human_q.png"),
+        ):
+            log(f"::warning::bio {day}: no zonal/{day}.json: the strip shows no biosphere power")
         patched.append(day)
         stats[day] = built.stats
         s = built.stats
+        ratios = (
+            f"; bio_eff up to {s['bio_eff']['max']:.2f} % (p99 {s['bio_eff']['p99']:.2f}), "
+            f"bio_wue up to {s['bio_wue']['max']:.3f} (p99 {s['bio_wue']['p99']:.3f})"
+            if "bio_eff" in s
+            else "; no bio_eff or bio_wue (the date has no published asr_sfc and lh)"
+        )
         log(
             f"bio {day}: world GPP {s['world_gpp_tw']:.1f} TW, respiration "
             f"{s['world_reco_tw']:.1f} TW, net {s['world_nee_tw']:+.1f} TW; "
             f"{100 * (s['negative_nee_share'] or 0):.0f} % of land cells release more than they "
-            f"store; clipped {sum(s[lid]['clipped'] for lid in BIO_LAYERS)} values; "
+            f"store; clipped {sum(s[lid]['clipped'] for lid in built.codes)} values; "
             f"largest values gpp {s['bio_gpp']['max']:.1f}, reco {s['bio_reco']['max']:.1f}, "
-            f"nee {s['bio_nee']['min']:.1f} to {s['bio_nee']['max']:.1f} W m-2"
+            f"nee {s['bio_nee']['min']:.1f} to {s['bio_nee']['max']:.1f} W m-2{ratios}"
         )
     if patched:
-        build_series(out, layers=list(BIO_LAYERS))
-        refresh_manifest(out, add_layers=list(BIO_LAYERS))  # last: the front end reads it first
+        have = [
+            lid for lid in BIO_LAYERS if any((out / "fields").glob(f"*/{lid}.png"))
+        ]  # every layer some date has: a layer no date could build is not added
+        build_series(out, layers=have)
+        refresh_manifest(out, add_layers=have)  # last: the front end reads it first
     return patched, skipped, stats
 
 
@@ -576,6 +782,11 @@ def run_bio_daily(
     basis: str | None = None,
     force: bool = False,
     log: Callable[[str], None] = lambda _m: None,
+    wait_s: float = 0.0,
+    poll_s: float = POLL_S,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.monotonic,
+    chunk_days: int = CHUNK_DAYS,
 ) -> BioRun:
     """The daily job's biosphere step, on a runner that is gone afterwards.
 
@@ -608,6 +819,7 @@ def run_bio_daily(
     state = work / "bio"
     state.mkdir(parents=True, exist_ok=True)
     store.get(STATE_PREFIX + "pending.json", state / "pending.json")
+    store.get(STATE_PREFIX + "history.json", state / "history.json")
     stored = {
         k.removeprefix(STATE_PREFIX): v for k, v in store.list(STATE_PREFIX).items()
         if k.endswith(".npz")
@@ -615,22 +827,40 @@ def run_bio_daily(
     have = {date.fromisoformat(n.removesuffix(".npz")) for n in stored}
 
     if client is not None:
-        run.fetch = advance(client, [date.fromisoformat(d) for d in dates], state, log, have=have)
-        for day in run.fetch.saved:  # the days first, then the requests that produced them
-            store.put(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
-        if (state / "pending.json").is_file():
-            store.put(STATE_PREFIX + "pending.json", state / "pending.json")
-        have |= set(run.fetch.saved)
+        wanted = [date.fromisoformat(d) for d in dates]
+        deadline = now() + wait_s
+        run.fetch = FetchResult()
+        while True:
+            step = advance(client, wanted, state, log, chunk_days=chunk_days, have=have)
+            run.fetch.saved += step.saved
+            run.fetch.submitted += step.submitted
+            run.fetch.failed.update(step.failed)
+            run.fetch.pending = step.pending
+            for day in step.saved:  # the days first, then the requests that produced them
+                store.put(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
+            for name in ("history.json", "pending.json"):  # what was learned, then what is queued
+                if (state / name).is_file():
+                    store.put(STATE_PREFIX + name, state / name)
+            have |= set(step.saved)
+            if not step.pending or now() >= deadline:
+                break
+            sleep(poll_s)
         log(
             f"bio: {len(run.fetch.saved)} days collected, {len(run.fetch.submitted)} requests "
             f"submitted, {len(run.fetch.pending)} waiting at the ADS"
         )
 
     published = store.list("fields/")
+
+    def layers_wanted(d: str) -> tuple[str, ...]:
+        """What the date should have: the ratios only if its sunlight and latent heat exist."""
+        has = all(f"fields/{d}/{lid}.png" in published for lid in RATIO_INPUTS)
+        return BIO_LAYERS if has else CAMS_LAYERS
+
     candidates = [
         d for d in sorted(dates, reverse=True)
         if date.fromisoformat(d) in have
-        and (force or not all(f"fields/{d}/{lid}.png" in published for lid in BIO_LAYERS))
+        and (force or not all(f"fields/{d}/{lid}.png" in published for lid in layers_wanted(d)))
     ]  # fmt: skip
     todo: list[str] = []
     for day in candidates:
@@ -645,7 +875,7 @@ def run_bio_daily(
             continue
         store.get(mask_key, out / mask_key)
         try:
-            _prepare(out, work, day, basis)
+            _prepare(out, work, day, basis, ratios=False)  # the CAMS checks only: cheap
         except BioValidationError as e:
             run.skipped[day] = str(e)
             log(f"::warning::bio {day}: left without biosphere layers: {e}")
@@ -655,6 +885,14 @@ def run_bio_daily(
     if todo:
         keys = [k for d in todo for k in store.list(f"points/{d}/")]
         keys += [k for k in published if re.fullmatch(r"fields/[\d-]+/bio_\w+\.png", k)]
+        keys += [  # the ratios' inputs: the day's published sunlight and latent heat
+            f"fields/{d}/{lid}.png" for d in todo for lid in RATIO_INPUTS
+            if f"fields/{d}/{lid}.png" in published
+        ]
+        keys += [  # the strip's numbers: the human layers' map, and the zonal file it goes in
+            k for d in todo for k in (f"fields/{d}/human_q.png", f"zonal/{d}.json")
+            if k in published or k.startswith("zonal/")
+        ]
         keys += ["clim/clim.json"]
         with ThreadPoolExecutor(16) as pool:
             got = sum(pool.map(lambda k: store.get(k, out / k), keys))

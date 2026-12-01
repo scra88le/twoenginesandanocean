@@ -26,7 +26,7 @@ from pathlib import Path
 import numpy as np
 
 from .encode import NODATA, SHAPE, png_to_ints
-from .layers import BIO, EXTRAS, LATE_POINT_GENERATIONS, LATE_POINT_LAYERS, LAYERS
+from .layers import BIO_ALL, EXTRAS, LATE_POINT_GENERATIONS, LATE_POINT_LAYERS, LAYERS
 
 TILE = 20
 NTY, NTX = SHAPE[0] // TILE, SHAPE[1] // TILE  # 18 x 36 = 648 tiles
@@ -194,7 +194,7 @@ def build_series(out: Path, layers: list[str] | None = None) -> int:
     manifest = json.loads(path.read_text())
     dates: list[str] = manifest["dates"]
     written = 0
-    default = [lid for lid in manifest["built_layers"] if lid not in BIO]
+    default = [lid for lid in manifest["built_layers"] if lid not in BIO_ALL]
     for layer in layers if layers is not None else default:
         stack = np.full((len(dates), *SHAPE), NODATA, dtype="<u2")
         for k, d in enumerate(dates):

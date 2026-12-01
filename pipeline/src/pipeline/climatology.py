@@ -86,6 +86,11 @@ PRESSURE = Part("pressure", PRESSURE_MONTHLY, ("u250", "v250"), {"pressure_level
 # 2026-11-29 (proposal v3): downward surface solar for `sk_ratio` and the two surface stresses
 # for `w_wind`. Same dataset as SURFACE, so the CDS queue limit makes it wait its turn.
 STRESS = Part("stress", MONTHLY, ("ewss", "nsss", "ssrd"))
+# 2026-12-01 (milestone 29): the monthly means of the two inputs `bio_eff` and `bio_wue` are
+# divided by, for the months of the CAMS record (2024 on), so a Climate frame's numerator and
+# denominator cover the same period. NOT in `PARTS`: those are the 1991-2020 request sets the
+# anomalies wait for. `bioclim` requests it by year and month, and merges it by key.
+RECENT = Part("recent", MONTHLY, ("ssr", "slhf"))
 PARTS = (MAIN, SURFACE, PRESSURE, STRESS)
 EXTRA_PARTS = (SURFACE, PRESSURE, STRESS)
 
@@ -94,13 +99,15 @@ def year_chunks(first: int = FIRST_YEAR, last: int = LAST_YEAR, size: int = CHUN
     return [(y, min(y + size - 1, last)) for y in range(first, last + 1, size)]
 
 
-def chunk_request(first: int, last: int, part: Part = MAIN) -> FetchSpec:
-    """One request: the raw inputs of `part` for every month of `first`..`last`."""
+def chunk_request(
+    first: int, last: int, part: Part = MAIN, months: tuple[int, ...] = tuple(range(1, 13))
+) -> FetchSpec:
+    """One request: the raw inputs of `part` for `months` (all twelve) of `first`..`last`."""
     request = {
         "product_type": ["monthly_averaged_reanalysis"],
         "variable": [{**VARIABLES, **V3_VARIABLES}[k].cds_name for k in part.keys],
         "year": [str(y) for y in range(first, last + 1)],
-        "month": [f"{m:02d}" for m in range(1, 13)],
+        "month": [f"{m:02d}" for m in months],
         "time": ["00:00"],
         "data_format": "netcdf",
         "download_format": "zip",

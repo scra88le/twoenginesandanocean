@@ -150,17 +150,31 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
 - **The ocean overlay** is a second job in the same workflow, after the ERA5 build and never at the
   same time (both write the manifest). It runs even when the build failed, and a day it cannot
   download is logged as an error, retried the next run, and does not stop the other dates.
-- **The biosphere layers** (`bio_gpp`, `bio_reco`, `bio_nee`, milestone 28) are a third job, after
-  the ocean job and never alongside it. CAMS requests wait in the ADS queue for minutes to hours,
-  so the job never waits: it submits at most two requests (10 days each, newest first), keeps
-  their IDs in `state/bio/pending.json`, and collects the finished ones on the next run, saving
-  each day's 0.5° fluxes in `state/bio/{date}.npz`. Then it patches up to `bio_days` (15) published
-  dates that have a saved day and no layers yet, newest first. The first backfill of the whole
-  window therefore takes several runs (a few days, or run the workflow by hand). A date whose
-  world GPP is outside 60–300 TW is left without the layers and the run goes red, with the number
-  and a hint (`SOURCE_SIGN` for a non-positive total, `BIO_MASS_BASIS` when the other reading
-  would fit). `python -m pipeline.cli bio --store ... --rebuild --force [--basis carbon]` rebuilds
-  every date from the saved days with no download.
+- **The biosphere layers** (`bio_gpp`, `bio_reco`, `bio_nee`, `bio_eff`, `bio_wue`, milestones 28–29)
+  are a third job, after the ocean job and never alongside it. The ADS takes **one queued request at a
+  time** (two together were both rejected: "Maximum number queued requests for this dataset has
+  been reached", read with the Check sources workflow's `inspect_cams` input, 2026-12-01), and a
+  request runs for about half a minute, so the job submits one (10 days, newest first), waits for
+  it, and goes on to the next, for at most 25 minutes (`--wait-minutes`); one still queued then is
+  kept in `state/bio/pending.json` for the next run. Each day's 0.5° fluxes are saved in
+  `state/bio/{date}.npz`. Then it patches up to `bio_days` (15) published dates that lack a layer
+  they could have, newest first, from the saved day and the date's own published `asr_sfc` and
+  `lh` (for the two ratios). A backfill of the window is about a dozen requests, so one run can
+  collect it and the rest is patching, 15 dates a run (or run the workflow by hand). A request the
+  ADS rejects for any other reason logs the ADS's words, halves the days per request
+  (`state/bio/history.json`) and is not sent a third time; delete that file in the store to try
+  again. A date whose world GPP is outside 60–300 TW is left without the layers and the run goes
+  red, with the number and a hint (`SOURCE_SIGN` for a non-positive total, `BIO_MASS_BASIS` when
+  the other reading would fit). `python -m pipeline.cli bio --store ... --rebuild --force
+  [--basis carbon]` rebuilds every date from the saved days with no download.
+- **The biosphere's Climate frames** (milestone 29) are a one-off: Actions → Biosphere climate frames
+  → Run workflow, **and again until its log ends "frames are up to date"**. It needs the ADS and CDS
+  secrets and the climatology already published (and the human layers, for the humans' share in the
+  strip). CAMS goes one calendar month at a time (the run waits for it); ERA5 `ssr` and `slhf` for
+  the same months go to the CDS, which can queue for hours, so the run does not wait for them: it
+  remembers their request IDs in the store and collects them on the next run. When both cover every
+  complete month the run builds the 13 frames and publishes them, manifest last. A new complete
+  month makes the next run rebuild them; after a new `climatology` run, use `force`.
 - **The human layers** (the technosphere, milestones 24–25) come from grids kept in the store
   (`state/human/`): `human_YEAR.nc` (the energy year's components and monthly frames, ~5 MB)
   and `t_normal.nc` (the 1991–2020 monthly skin temperature). The daily job downloads them and

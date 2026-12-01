@@ -845,3 +845,59 @@ def world_power_tw(field) -> float:
     """The area-weighted sum of a (360, 720) field in W m-2 over the Earth, in TW; NaN cells
     (masked ocean) are left out."""
     return float(np.nansum(np.asarray(field, dtype="float64") * _AREA_ROW[:, None]) / 1e12)
+
+
+# Two ratios that set the biosphere against the other engines (milestone 29).
+MIN_ABSORBED_SUNLIGHT = 10.0  # W m-2; below this `bio_eff` is masked (polar night)
+
+# The theoretical ceiling for photosynthesis, for the `bio_eff` info panel. Zhu, X.-G., Long,
+# S. P. & Ort, D. R. (2008), "What is the maximum efficiency with which photosynthesis can
+# convert solar energy into biomass?", Current Opinion in Biotechnology 19, 153-159: about 4.6 %
+# of total (full-spectrum) incident sunlight for C3 plants and 6 % for C4, at 30 C and today's
+# CO2 level (read from the abstract, as listed by the publisher; the full text was not read).
+# Of photosynthetically active radiation alone the same group gives 9.4 % and 12.3 %: not used.
+PHOTOSYNTHESIS_CEILING_PCT = {"c3": 4.6, "c4": 6.0}
+PHOTOSYNTHESIS_CEILING_REFERENCE = (
+    "Zhu, Long & Ort (2008), Current Opinion in Biotechnology 19, 153-159"
+)
+
+
+def photosynthetic_efficiency(gpp, asr_sfc):
+    """`bio_eff` = `bio_gpp` / `asr_sfc` x 100, per cent. Returns (efficiency, masked); masked
+    where less than 10 W m-2 of sunlight is absorbed. Gross production over absorbed sunlight,
+    which is not the quantity of Zhu et al. (net biomass over incident sunlight)."""
+    gpp, sun = np.asarray(gpp, dtype="float64"), np.asarray(asr_sfc, dtype="float64")
+    masked = ~(sun >= MIN_ABSORBED_SUNLIGHT)  # NaN sunlight is masked too
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(masked, np.nan, 100.0 * gpp / sun), masked
+
+
+def free_energy_per_evaporation(gpp, le):
+    """`bio_wue` = `bio_gpp` / `le`, a ratio (free energy stored per unit of latent heat, so
+    per unit of water evaporated). Returns (ratio, masked); masked where LE < 10 W m-2
+    (`MIN_TURBULENT_FLUX`, as for the evaporative fraction)."""
+    gpp, le = np.asarray(gpp, dtype="float64"), np.asarray(le, dtype="float64")
+    masked = ~(le >= MIN_TURBULENT_FLUX)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(masked, np.nan, gpp / le), masked
+
+
+LATENT_HEAT_VAPORISATION = 2.45e6  # J per kg of water, at about 20 C
+
+
+def carbon_per_water(ratio):
+    """Grams of carbon fixed per kg of water evaporated, from `bio_wue`'s ratio: each kg takes
+    L_v of latent heat, `ratio` of which is stored as free energy, E_C per gram of carbon."""
+    return np.asarray(ratio, dtype="float64") * LATENT_HEAT_VAPORISATION / E_CARBON
+
+
+def earth_mean_from_tw(tw: float) -> float:
+    """A world total in TW as its mean over the whole Earth's surface, W m-2: 157.6 TW of
+    gross primary production is 0.309 W m-2."""
+    return float(tw) * 1e12 / float(_AREA_ROW.sum() * NLON)
+
+
+def share_pct(part: float, whole: float) -> float | None:
+    """`part` as a per cent of `whole` (human primary power against biosphere power); None
+    when `whole` is not positive."""
+    return 100.0 * float(part) / float(whole) if whole > 0 else None

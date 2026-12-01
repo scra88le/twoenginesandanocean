@@ -112,6 +112,7 @@ html, body { margin: 0; height: 100%; background: var(--ground); color: var(--te
 .ro-table tr:first-child td { border-top: 0; }
 .ro-item { display: flex; justify-content: space-between; gap: 8px; }
 .ro-name { color: var(--muted); }
+.ro-period { font-weight: 400; font-size: 11px; white-space: normal; max-width: 7em; }
 .ro-value { font-variant-numeric: tabular-nums; text-align: right; }
 .ro-message { color: var(--muted); padding: 6px 0; }
 .ro-chart-title { font-size: 12px; font-weight: 600; margin-top: 4px; }

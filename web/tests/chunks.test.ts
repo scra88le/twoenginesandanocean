@@ -3,7 +3,7 @@ import { expect, test } from 'vitest';
 import { parseSeries, pointCodes, seriesCodes, tileOf } from '../src/chunks';
 import { cellIndex } from '../src/grid';
 import type { Manifest } from '../src/manifest';
-import { formatPlace, readoutItems, seriesData } from '../src/readout';
+import { climateChartTitle, formatPlace, readoutItems, seriesData } from '../src/readout';
 
 // Fixtures from pipeline/scripts/make_web_fixtures.py, written by the real pipeline.
 const root = new URL('../e2e/fixtures/data/', import.meta.url);
@@ -36,7 +36,7 @@ test('a point chunk gives every field at a cell, decoded to readout text', () =>
   const rows = readoutItems(manifest, codes);
   const item = (id: string) => rows.flatMap((r) => r.items).find((x) => x.id === id)!;
   expect(rows.map((r) => r.label)).toEqual([
-    'Fuel', 'Hot side', 'Cold side', 'Ceiling', 'Max power', 'Actual', 'Split', 'Output', 'Water', 'Humans',
+    'Fuel', 'Hot side', 'Cold side', 'Ceiling', 'Max power', 'Actual', 'Split', 'Output', 'Water', 'Engine three', 'Humans',
   ]);
   expect(item('t_emit').text).toBe('236.00 K (−37.1 °C)');
   expect(item('t_skin').text).toBe('300.00 K (26.9 °C)');
@@ -45,6 +45,10 @@ test('a point chunk gives every field at a cell, decoded to readout text', () =>
   expect(item('j_opt').note).toMatch(/^Ocean and sea ice/);
   expect(item('g_max').text).toBe('not available yet'); // not built in the fixtures
   expect(item('human_q').text).toBe('not available yet');
+  // Engine three: in the fixtures the biosphere layers are not built, so the row says so
+  expect(rows.find((r) => r.label === 'Engine three')!.items.map((x) => [x.id, x.text])).toEqual([
+    ['bio_gpp', 'not available yet'], ['bio_reco', 'not available yet'], ['bio_nee', 'not available yet'],
+  ]);
 });
 
 test('on land the extras have values', () => {
@@ -100,4 +104,22 @@ test('a chunk from before later fields were added reads them as no data', () => 
   expect(later.get('human_work')).toBe(0);
   expect(later.get('human_heat')).toBe(0);
   expect(() => pointCodes(new ArrayBuffer(full.byteLength + 800), points.fields, 20, 0)).toThrow(/bytes/);
+});
+
+test('the 12-month chart is titled with the own Climate period of the layer', () => {
+  const t = { title: 'Biosphere power, GPP', units: 'W m-2' };
+  expect(climateChartTitle(t, '1991-2020')).toBe('Biosphere power, GPP (W m⁻²), 1991–2020 monthly means');
+  expect(climateChartTitle({ ...t, climate_label: 'CAMS 2025–2026' }, '1991-2020')).toBe(
+    'Biosphere power, GPP (W m⁻²), CAMS 2025–2026, typical months',
+  );
+});
+
+test('in Climate mode a row names its own period when its layers have one', () => {
+  const m = structuredClone(manifest);
+  m.layers.bio_gpp = { ...m.layers.asr_sfc!, climate_label: 'CAMS 2025–2026' };
+  const codes = new Map<string, number>();
+  const rows = (climate: boolean) => readoutItems(m, codes, climate);
+  expect(rows(true).find((r) => r.label === 'Engine three')!.period).toBe('CAMS 2025–2026');
+  expect(rows(true).find((r) => r.label === 'Fuel')!.period).toBeUndefined(); // 1991–2020 rows say nothing
+  expect(rows(false).every((r) => r.period === undefined)).toBe(true); // a day is a day
 });

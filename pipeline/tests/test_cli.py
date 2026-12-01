@@ -159,8 +159,11 @@ def test_bio_needs_a_store_uses_the_ads_unless_rebuilding_and_fails_on_a_skipped
 
     seen = {}
 
-    def fake_run(store, out, work, client, max_dates, basis, force, log):
-        seen.update(store=store, client=client, max_dates=max_dates, basis=basis, force=force)
+    def fake_run(store, out, work, client, max_dates, basis, force, log, wait_s):
+        seen.update(
+            store=store, client=client, max_dates=max_dates, basis=basis, force=force,
+            wait_s=wait_s,
+        )  # fmt: skip
         return bio.BioRun(patched=["2026-10-01"], skipped=seen.get("skip", {}))
 
     monkeypatch.setattr(bio, "run_bio_daily", fake_run)
@@ -171,12 +174,14 @@ def test_bio_needs_a_store_uses_the_ads_unless_rebuilding_and_fails_on_a_skipped
     assert main(["bio", "--store", "s3://b"]) == 0
     assert seen == {
         "store": "store:s3://b", "client": "ads-client", "max_dates": bio.MAX_DATES,
-        "basis": None, "force": False,
+        "basis": None, "force": False, "wait_s": 25 * 60.0,  # the ADS: one request at a time
     }  # fmt: skip
     assert main(["bio", "--store", "s3://b", "--max-dates", "4", "--basis", "carbon",
                  "--force", "--rebuild"]) == 0  # fmt: skip
     assert seen["client"] is None and seen["max_dates"] == 4 and seen["basis"] == "carbon"
     assert seen["force"] is True
+    main(["bio", "--store", "s3://b", "--wait-minutes", "0"])
+    assert seen["wait_s"] == 0
     seen["skip"] = {"2026-10-02": "world GPP 20.0 TW is outside 60-300 TW"}
     assert main(["bio", "--store", "s3://b"]) == 1  # a date left without the layers: red run
     assert "::error::bio 2026-10-02" in capsys.readouterr().err
@@ -211,3 +216,37 @@ def test_check_sources_writes_the_report_and_survives_dead_catalogues(
     assert report.startswith("# Source checks") and "HTTP 403" in report
     assert "not installed" in report and "HTTP 200" in report  # the other checks still ran
     assert report in capsys.readouterr().out
+
+
+def test_bio_climatology_needs_a_store_checks_both_keys_and_is_red_only_on_a_failed_request(
+    monkeypatch, capsys
+):
+    from pipeline import bio, bioclim
+    from pipeline.cli import main
+
+    seen = {}
+
+    def fake_run(store, out, work, ads, cds, basis, force, wait_s, log):
+        seen.update(store=store, ads=ads, cds=cds, basis=basis, force=force, wait_s=wait_s)
+        return bioclim.ClimRun(
+            cams=bioclim.Advance(failed=seen.get("failed", {})),
+            era5=bioclim.Advance(),
+            waiting_for=seen.get("waiting", []),
+        )
+
+    monkeypatch.setattr(bioclim, "run_bio_climatology", fake_run)
+    monkeypatch.setattr(bio, "client", lambda: "ads-client")
+    monkeypatch.setattr("pipeline.fetch.client", lambda: "cds-client")
+    monkeypatch.setattr("pipeline.store.open_store", lambda url: f"store:{url}")
+    assert main(["bio-climatology"]) == 2 and "store" in capsys.readouterr().err.lower()
+    assert main(["bio-climatology", "--store", "s3://b"]) == 0
+    assert seen == {"store": "store:s3://b", "ads": "ads-client", "cds": "cds-client",
+                    "basis": None, "force": False, "wait_s": 3600.0}  # fmt: skip
+    assert "frames are up to date" in capsys.readouterr().out
+    seen["waiting"] = ["ERA5 2025-01"]
+    assert main(["bio-climatology", "--store", "s3://b", "--force", "--wait-minutes", "5"]) == 0
+    assert seen["force"] is True and seen["wait_s"] == 300.0  # unfinished is not a failure
+    assert "run it again" in capsys.readouterr().out
+    seen["failed"] = {"2025-02": "2025-02 rejected: request too large"}
+    assert main(["bio-climatology", "--store", "s3://b"]) == 1
+    assert "::error::bio-climatology 2025-02" in capsys.readouterr().err

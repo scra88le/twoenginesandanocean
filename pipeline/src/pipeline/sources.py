@@ -617,6 +617,76 @@ def probe_cams(
     return lines
 
 
+def _scrub(text: str) -> str:
+    """The report goes into a public run log: no e-mail addresses."""
+    from .bio import _EMAIL
+
+    return _EMAIL.sub("<email>", text)
+
+
+def inspect_cams(
+    client: Any,
+    request_ids: Sequence[str] = (),
+    sizes: Sequence[int] = (1, 2, 5, 10),
+    recent: int = 8,
+    day: date | None = None,
+) -> list[str]:
+    """Why were the bio job's requests rejected? For each given request ID, and for the
+    account's `recent` newest jobs on the dataset when none is given: status, times, the
+    request as the ADS stored it, and the reason (`bio.failure_reason`). Then the ADS's own
+    cost estimate for requests of `sizes` days, with its limits, so a size limit shows up as a
+    number. Nothing is submitted, and nothing that names the account is printed."""
+    from . import bio
+
+    lines: list[str] = []
+    try:
+        client.check_authentication()
+        lines.append("- authentication: ok")
+    except Exception as e:  # noqa: BLE001
+        return [f"- authentication: ERROR {type(e).__name__}: {_scrub(str(e))[:300]}"]
+    ids = list(request_ids)
+    if not ids:
+        try:
+            jobs = client.get_jobs(limit=recent, sortby="-created")
+            ids = list(jobs.request_ids)
+            lines.append(f"- the account's {len(ids)} newest jobs: {', '.join(ids) or 'none'}")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"- listing jobs: ERROR {type(e).__name__}: {_scrub(str(e))[:300]}")
+    for rid in ids:
+        try:
+            remote = client.get_remote(rid)
+            reply = remote.json
+            meta = reply.get("metadata") or {}
+            shown = {
+                "status": reply.get("status"),
+                "dataset": reply.get("processID"),
+                "created": reply.get("created"),
+                "started": reply.get("started"),
+                "finished": reply.get("finished"),
+                "request": (meta.get("request") or {}).get("ids"),
+            }
+            lines.append(f"- request {rid}: {_scrub(json.dumps(shown, default=str))}")
+            if shown["status"] in ("failed", "rejected", "dismissed"):
+                lines.append(f"  - reason: {bio.failure_reason(remote, max_chars=1500)}")
+            for entry in sorted(meta.get("log") or [])[-8:]:
+                lines.append(f"  - log: {_scrub(' '.join(str(entry[-1]).split()))[:300]}")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"- request {rid}: ERROR {type(e).__name__}: {_scrub(str(e))[:300]}")
+    last = day or date.today() - timedelta(days=7)
+    for n in sizes:
+        request = bio.build_request([last - timedelta(days=k) for k in range(n)])
+        try:
+            costs = client.estimate_costs(bio.ADS_COLLECTION, request)
+            lines.append(
+                f"- estimate for {n} day(s) ({request['date'][0]}): "
+                f"{_scrub(json.dumps(costs, default=str))[:700]}"
+            )
+        except Exception as e:  # noqa: BLE001
+            why = _scrub(str(e))[:300]
+            lines.append(f"- estimate for {n} day(s): ERROR {type(e).__name__}: {why}")
+    return lines
+
+
 class _Stop(Exception):
     """A probe stage failed and said so in the report."""
 
@@ -630,6 +700,7 @@ def default_checks(
     era5_probe: Callable[[], list[str]] | None = None,
     search: Callable[[str], Any] | None = None,
     cams_probe: Callable[[], list[str]] | None = None,
+    cams_inspect: Callable[[], list[str]] | None = None,
 ) -> tuple[Check, ...]:
     def marine(_fetch: Fetch) -> list[str]:
         return [
@@ -650,6 +721,8 @@ def default_checks(
         checks.append(("ERA5 probe: one real daily_sum request", lambda _f: era5_probe()))
     if cams_probe is not None:
         checks.append(("CAMS probe: one real request, one forecast day", lambda _f: cams_probe()))
+    if cams_inspect is not None:
+        checks.append(("CAMS requests: what the ADS says about them", lambda _f: cams_inspect()))
     return tuple(checks)
 
 

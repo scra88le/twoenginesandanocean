@@ -77,6 +77,10 @@ export interface ClimMeta {
   uv_file?: string; // clim/{frame}/{layer}_uv.png: divergent flux and mean-flow vectors
   uv_layers?: string[]; // layers that have a climate uv file
   flux_ref?: number; // arrow reference (W m-1) shared by all frames: 98th percentile of |F|
+  // The biosphere layers' typical months (milestone 29): typical months of the CAMS record, not
+  // 1991-2020. `months` is how many years each calendar month averages ("03": 3), `left_out` the
+  // months with too few (no frame, no Year frame).
+  bio?: { label: string; period: string; through: string; months: Record<string, number>; left_out: string[] };
 }
 
 /** A readout-only quantity in the point chunks (not a map layer). */

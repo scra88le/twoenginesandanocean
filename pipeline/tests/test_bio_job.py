@@ -15,7 +15,7 @@ from test_bio_fetch import FakeQueue
 from pipeline import bio, deploy, derived
 from pipeline import points as pts
 from pipeline.encode import MASKED, NODATA, png_to_ints, quantise, scalar_png
-from pipeline.layers import BIO, LAYERS
+from pipeline.layers import BIO, BIO_ALL, LAYERS
 from pipeline.store import LocalStore
 
 LAT = 89.75 - 0.5 * np.arange(360)
@@ -40,7 +40,13 @@ def scale_for(tw: float) -> float:
     return tw / derived.world_power_tw(np.where(OCEAN, np.nan, w))
 
 
-def make_published(root, dates=DATES, with_g_max=True, layout=1) -> LocalStore:
+ZONAL = {"lat": [0.0], "global": {"asr_toa": 242.0, "olr": 240.0, "j_conv": 101.0}}
+
+
+def make_published(
+    root, dates=DATES, with_g_max=True, layout=1, with_inputs=True, with_zonal=True,
+    human_tw=None,
+) -> LocalStore:
     """A bucket as the daily build leaves it: no biosphere layers, point chunks in an older
     layout (`POINT_LAYOUTS[layout]`), a manifest with clim, radiative and ocean blocks."""
     out = root / "published"
@@ -53,6 +59,21 @@ def make_published(root, dates=DATES, with_g_max=True, layout=1) -> LocalStore:
             (out / "fields" / d / "g_max.png").write_bytes(scalar_png(codes))
         (out / "fields" / d).mkdir(parents=True, exist_ok=True)
         (out / "fields" / d / "olr.png").write_bytes(f"olr-{d}".encode())
+        if with_zonal:  # the file the ERA5 build wrote
+            (out / "zonal").mkdir(parents=True, exist_ok=True)
+            (out / "zonal" / f"{d}.json").write_text(json.dumps(ZONAL))
+        if human_tw is not None:  # the human layers' published map, uniform over the Earth
+            spec = LAYERS["human_q"]
+            watts = human_tw * 1e12 / (4 * np.pi * derived.EARTH_RADIUS**2)
+            ints, _ = quantise(np.full(OCEAN.shape, watts), OCEAN & False, *spec.encode,
+                               log=True, step=spec.resolution)  # fmt: skip
+            (out / "fields" / d / "human_q.png").write_bytes(scalar_png(ints))
+        if with_inputs:  # the day's sunlight and latent heat, as the ERA5 build publishes them
+            for lid, value in (("asr_sfc", 200.0), ("lh", 100.0)):
+                spec = LAYERS[lid]
+                ints, _ = quantise(np.full(OCEAN.shape, value), OCEAN & False, *spec.encode,
+                                   step=spec.resolution)  # fmt: skip
+                (out / "fields" / d / f"{lid}.png").write_bytes(scalar_png(ints))
         folder = out / "points" / d
         folder.mkdir(parents=True, exist_ok=True)
         for ty in range(pts.NTY):
@@ -65,7 +86,7 @@ def make_published(root, dates=DATES, with_g_max=True, layout=1) -> LocalStore:
     (out / "series" / "olr" / "0_0.bin").write_bytes(b"olr-series")
     from pipeline.publish import build_manifest
 
-    built = ["g_max", "olr"]
+    built = ["g_max", "olr", *(["asr_sfc", "lh"] if with_inputs else [])]
     stamp = "2026-11-09T00:00:00Z"
     manifest = build_manifest(list(dates), stamp, built, CLIM, RADIATIVE, OCEAN_BLOCK)
     (out / "manifest.json").write_text(json.dumps(manifest))
@@ -120,8 +141,11 @@ def test_published_dates_with_a_saved_day_get_the_three_layers_and_the_rest_is_u
         assert f"fields/2026-11-03/{lid}.png" not in after  # no saved day yet
     for key, info in before.items():  # nothing that was published has changed or gone
         assert key in after
-        if key != "manifest.json" and not key.startswith("points/"):
+        patched_zonal = key in ("zonal/2026-11-01.json", "zonal/2026-11-02.json")
+        if key != "manifest.json" and not key.startswith("points/") and not patched_zonal:
             assert after[key].size == info.size and after[key].md5 == info.md5, key
+    for day in ("2026-11-01", "2026-11-02"):  # the strip's numbers go into the patched dates'
+        assert after[f"zonal/{day}.json"].size > before[f"zonal/{day}.json"].size
     # a runner that started empty downloaded only what it needed
     assert not (out / "fields" / "2026-11-01" / "olr.png").exists()
     assert not (out / "points" / "2026-11-03").exists()
@@ -134,7 +158,7 @@ def test_the_manifest_keeps_everything_but_gains_the_built_layers(tmp_path):
     run(store, tmp_path)
     new = json.loads((tmp_path / "bucket" / "manifest.json").read_text())
     assert new["dates"] == old["dates"]
-    assert set(new["built_layers"]) == set(old["built_layers"]) | set(BIO)
+    assert set(new["built_layers"]) == set(old["built_layers"]) | set(BIO_ALL)
     # the blocks the job did not make must come through unchanged: a partial data root must
     # not blank Climate mode (clim), the strip's radiative values or the ocean overlay
     assert new["clim"] == old["clim"] and new["clim"] is not None
@@ -148,10 +172,10 @@ def test_point_chunks_are_upgraded_and_keep_their_old_fields(tmp_path):
     save_state(store, tmp_path, "2026-11-01", 100.0)
     run(store, tmp_path)
     tile = pts.read_tile((tmp_path / "bucket" / "points" / "2026-11-01" / "10_5.bin").read_bytes())
-    assert len(tile) == len(pts.POINT_FIELDS) == 32
+    assert len(tile) == len(pts.POINT_FIELDS) == 34
     assert (tile["olr"] == 7 + len("2026-11-01")).all()  # the old fields as they were
     assert (tile["human_heat"] == 7 + len("2026-11-01")).all()
-    for lid in BIO:
+    for lid in BIO_ALL:
         assert (tile[lid] >= NODATA).all()
     # a date not patched keeps its old chunks, 29 fields
     other = (tmp_path / "bucket" / "points" / "2026-11-02" / "10_5.bin").read_bytes()
@@ -350,6 +374,188 @@ def test_it_reports_the_sizes_the_storage_budget_needs(tmp_path):
     save_state(store, tmp_path, "2026-11-01", 100.0)
     result, _, _ = run(store, tmp_path)
     m = result.measured
-    assert m["png_files"] == 3 and 0 < m["png_largest_bytes"] < 400_000
-    assert m["series_files"] == 3 * 648 and m["points_patched"] == 648
+    assert m["png_files"] == 5 and 0 < m["png_largest_bytes"] < 400_000  # milestone 29: five
+    assert m["series_files"] == 5 * 648 and m["points_patched"] == 648
     assert result.uploaded.uploaded > 3 * 648  # PNGs, chunks, series and the manifest
+
+
+# ---- a rejection survives the runner ------------------------------------------------------
+
+
+def test_what_a_rejection_taught_is_stored_and_used_by_the_next_run(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads1", polls_until_done=0, max_days=1)
+    run(store, tmp_path, ads, tag="r1")  # submits the three days in one request
+    first, _, _ = run(store, tmp_path, ads, tag="r2")  # sees it rejected: records, asks for less
+    assert any("request too large" in why for why in first.fetch.failed.values())
+    stored = json.loads((tmp_path / "bucket" / "state" / "bio" / "history.json").read_text())
+    assert stored["chunk_days"] == 1 and stored["rejected"]
+    # run 2 itself already asked for less: single days, after the first request of three
+    spans = [r["date"][0].split("/") for r in ads.submitted]
+    assert spans[0][0] != spans[0][1]
+    assert len(spans) > 1 and all(first == last for first, last in spans[1:])
+
+
+# ---- waiting for the ADS, a bounded time --------------------------------------------------
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def test_with_a_wait_the_requests_go_one_after_another_inside_one_run(tmp_path):
+    store = make_published(tmp_path)  # three dates; saved days are chunked, one request at a time
+    ads = Ads(tmp_path / "ads", polls_until_done=2, max_queued=1, outcome="successful")
+    ads.scale = scale_for(100.0)
+    clock = Clock()
+    result, _, _ = run(
+        store, tmp_path, ads, wait_s=600.0, poll_s=30.0, sleep=clock.sleep, now=clock.now,
+        chunk_days=1,
+    )  # fmt: skip
+    assert len(ads.submitted) == 3  # one day each, one at a time
+    assert sorted(result.patched) == DATES  # collected and patched in the same run
+    assert result.fetch.failed == {} and clock.t > 0
+    assert set(f"state/bio/{d}.npz" for d in DATES) <= set(store.list("state/bio/"))
+
+
+def test_the_wait_is_bounded_and_what_is_still_queued_is_left_for_the_next_run(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads", polls_until_done=10_000, max_queued=1)  # never finishes
+    clock = Clock()
+    result, _, _ = run(
+        store, tmp_path, ads, wait_s=300.0, poll_s=30.0, sleep=clock.sleep, now=clock.now
+    )
+    assert 300.0 <= clock.t <= 330.0 and result.patched == []
+    pending = json.loads((tmp_path / "bucket" / "state" / "bio" / "pending.json").read_text())
+    assert len(pending) == 1  # its ID is kept for the next run
+    assert len(ads.submitted) == 1
+
+
+def test_no_wait_by_default(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads", polls_until_done=3, max_queued=1)
+    clock = Clock()
+    run(store, tmp_path, ads, sleep=clock.sleep, now=clock.now)
+    assert clock.t == 0.0
+
+
+# ---- bio_eff and bio_wue in the job (milestone 29) -----------------------------------------
+
+
+def decoded(out, day, lid):
+    from pipeline.encode import decode
+
+    spec = LAYERS[lid]
+    return decode(png_to_ints((out / "fields" / day / f"{lid}.png").read_bytes()),
+                  *spec.encode, spec.log, spec.resolution)  # fmt: skip
+
+
+def test_dates_get_the_two_ratios_from_their_published_sunlight_and_latent_heat(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    result, out, _ = run(store, tmp_path)
+    assert result.patched == ["2026-11-01"]
+    after = store.list("")
+    for lid in ("bio_eff", "bio_wue"):
+        assert f"fields/2026-11-01/{lid}.png" in after
+        assert f"series/{lid}/0_0.bin" in after and f"series/{lid}/35_17.bin" in after
+    gpp, eff, wue = (decoded(out, "2026-11-01", i) for i in ("bio_gpp", "bio_eff", "bio_wue"))
+    np.testing.assert_allclose(eff[LAND], 100 * gpp[LAND] / 200.0, atol=0.01)
+    np.testing.assert_allclose(wue[LAND], gpp[LAND] / 100.0, atol=0.0005)
+    manifest = json.loads((tmp_path / "bucket" / "manifest.json").read_text())
+    assert {"bio_eff", "bio_wue"} <= set(manifest["built_layers"])
+    assert manifest["layers"]["bio_eff"]["units"] == "%"
+
+
+def test_the_point_chunks_are_upgraded_to_the_34_field_layout(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path)
+    path = tmp_path / "bucket" / "points" / "2026-11-01" / pts.tile_name(0, 0)
+    data = path.read_bytes()  # a folder store keeps chunks as they are
+    assert len(pts.POINT_FIELDS) == 34
+    assert len(data) == 34 * pts.TILE * pts.TILE * 2
+
+
+def test_a_date_without_published_sunlight_still_gets_the_three_cams_layers(tmp_path):
+    store = make_published(tmp_path, with_inputs=False)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    logged = []
+    result, _, _ = run(store, tmp_path, log=logged.append)
+    assert result.patched == ["2026-11-01"]
+    after = store.list("")
+    assert "fields/2026-11-01/bio_gpp.png" in after
+    assert "fields/2026-11-01/bio_eff.png" not in after
+    assert not any("bio_eff" in k for k in after if k.startswith("series/"))
+    manifest = json.loads((tmp_path / "bucket" / "manifest.json").read_text())
+    assert "bio_eff" not in manifest["built_layers"]
+
+
+def test_a_date_with_the_three_layers_but_not_the_ratios_is_patched_again(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path, tag="first")
+    # the state of milestone 28: the three layers published, the ratios not
+    for lid in ("bio_eff", "bio_wue"):
+        (tmp_path / "bucket" / "fields" / "2026-11-01" / f"{lid}.png").unlink()
+    result, _, _ = run(store, tmp_path, tag="second")
+    assert result.patched == ["2026-11-01"]
+    assert "fields/2026-11-01/bio_wue.png" in store.list("fields/")
+    again, _, _ = run(store, tmp_path, tag="third")
+    assert again.patched == []  # now complete: not patched a third time
+
+
+def test_a_date_whose_inputs_are_missing_is_not_patched_again_and_again(tmp_path):
+    store = make_published(tmp_path, with_inputs=False)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path, tag="first")
+    again, _, _ = run(store, tmp_path, tag="second")
+    assert again.patched == []  # the ratios cannot be built: nothing is left to do
+
+
+# ---- the global strip's numbers: the job patches the date's zonal file ---------------------
+
+
+def zonal_global(store_root, day):
+    return json.loads((store_root / "bucket" / "zonal" / f"{day}.json").read_text())["global"]
+
+
+def test_the_date_s_zonal_file_gains_biosphere_power_and_keeps_the_rest(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    result, _, _ = run(store, tmp_path)
+    g = zonal_global(tmp_path, "2026-11-01")
+    assert g["bio_gpp_tw"] == pytest.approx(result.stats["2026-11-01"]["world_gpp_tw"], abs=1e-3)
+    assert g["bio_gpp_tw"] == pytest.approx(100.0, abs=0.01)
+    assert g["bio_gpp"] == pytest.approx(derived.earth_mean_from_tw(100.0), abs=1e-3)  # W m-2
+    assert (g["asr_toa"], g["olr"], g["j_conv"]) == (242.0, 240.0, 101.0)  # untouched
+    assert "human_share_pct" not in g  # no human layers published: no share, not a made-up one
+    assert "bio_period" not in g  # a day is a day: only Climate frames carry a period
+    assert "bio_gpp" not in zonal_global(tmp_path, "2026-11-02")  # not patched, not touched
+
+
+def test_human_power_is_given_as_a_share_when_the_date_has_the_human_layers(tmp_path):
+    store = make_published(tmp_path, human_tw=18.7)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path)
+    g = zonal_global(tmp_path, "2026-11-01")
+    assert g["human_tw"] == pytest.approx(18.7, rel=0.02)  # read back from the log-packed map
+    assert g["human_share_pct"] == pytest.approx(18.7, rel=0.03)  # of 100 TW
+    assert g["human_share_pct"] == pytest.approx(100 * g["human_tw"] / g["bio_gpp_tw"], abs=0.02)
+
+
+def test_a_date_without_a_zonal_file_is_still_patched_and_says_so(tmp_path):
+    store = make_published(tmp_path, with_zonal=False)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    logged = []
+    result, _, _ = run(store, tmp_path, log=logged.append)
+    assert result.patched == ["2026-11-01"]
+    assert any("zonal/2026-11-01.json" in m for m in logged)
+    assert not any(k.startswith("zonal/") for k in store.list("zonal/"))

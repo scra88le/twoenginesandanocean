@@ -142,3 +142,76 @@ def test_the_ocean_mask_is_the_published_land_sea_mask_from_g_max():
     codes, _ = quantise(values, OCEAN, *spec.encode, step=spec.resolution)
     mask = bio.ocean_mask_from_png(scalar_png(codes))
     np.testing.assert_array_equal(mask, OCEAN)
+
+
+# ---- bio_eff and bio_wue from the day's sunlight and latent heat (milestone 29) -------------
+
+
+def ratios_inputs():
+    asr = np.where(OCEAN, 150.0, 200.0)  # the PNG has values over the ocean too
+    le = np.where(OCEAN, 80.0, 100.0)
+    return asr, le
+
+
+def values_of(day, lid):
+    s = LAYERS[lid]
+    return decode(day.codes[lid], *s.encode, log=False, step=s.resolution)
+
+
+def test_without_sunlight_and_latent_heat_only_the_three_cams_layers_are_built():
+    assert set(bio.day_layers(fields(), OCEAN).codes) == {"bio_gpp", "bio_reco", "bio_nee"}
+
+
+def test_with_them_the_two_ratios_are_built_from_the_same_gpp():
+    asr, le = ratios_inputs()
+    day = bio.day_layers(fields(100.0, 110.0), OCEAN, asr_sfc=asr, le=le)
+    assert set(day.codes) == {"bio_gpp", "bio_reco", "bio_nee", "bio_eff", "bio_wue"}
+    gpp_w = derived.carbon_power_from_mass_flux(fields(100.0, 110.0)["gpp"], "co2")
+    eff = values_of(day, "bio_eff")
+    wue = values_of(day, "bio_wue")
+    np.testing.assert_allclose(eff[LAND], (100 * gpp_w / 200.0)[LAND], atol=0.002)
+    np.testing.assert_allclose(wue[LAND], (gpp_w / 100.0)[LAND], atol=0.0001)
+    for lid in ("bio_eff", "bio_wue"):
+        assert (day.codes[lid][OCEAN] == MASKED).all()  # land only, like the others
+
+
+def test_polar_night_and_dry_cells_are_masked_not_zero():
+    asr, le = ratios_inputs()
+    j, i = np.argwhere(LAND)[0]
+    k, m = np.argwhere(LAND)[1]
+    asr[j, i] = 5.0  # less than 10 W m-2 absorbed
+    le[k, m] = 5.0  # less than 10 W m-2 of latent heat
+    day = bio.day_layers(fields(), OCEAN, asr_sfc=asr, le=le)
+    assert day.codes["bio_eff"][j, i] == MASKED and day.codes["bio_wue"][j, i] > MASKED
+    assert day.codes["bio_wue"][k, m] == MASKED and day.codes["bio_eff"][k, m] > MASKED
+    assert day.codes["bio_gpp"][j, i] > MASKED  # the CAMS layers are untouched
+
+
+def test_missing_sunlight_is_no_data_and_not_masked():
+    asr, le = ratios_inputs()
+    j, i = np.argwhere(LAND)[0]
+    asr[j, i] = np.nan  # a cell the published map has no value for
+    day = bio.day_layers(fields(), OCEAN, asr_sfc=asr, le=le)
+    assert day.codes["bio_eff"][j, i] == 0 and day.codes["bio_wue"][j, i] > MASKED
+
+
+def test_the_ratios_report_their_ranges_and_clipping():
+    asr, le = ratios_inputs()
+    day = bio.day_layers(fields(), OCEAN, asr_sfc=asr, le=le)
+    for lid in ("bio_eff", "bio_wue"):
+        s = day.stats[lid]
+        assert s["clipped"] == 0 and s["max"] >= s["min"] >= 0
+
+
+def test_the_ratio_inputs_must_come_as_a_pair_and_on_the_grid():
+    asr, le = ratios_inputs()
+    with pytest.raises(ValueError, match="both"):
+        bio.day_layers(fields(), OCEAN, asr_sfc=asr)
+    with pytest.raises(ValueError, match="shape"):
+        bio.day_layers(fields(), OCEAN, asr_sfc=asr[:10], le=le[:10])
+
+
+def test_a_day_that_fails_its_check_builds_no_ratios_either():
+    asr, le = ratios_inputs()
+    with pytest.raises(bio.BioValidationError):
+        bio.day_layers(fields(20.0, 20.0), OCEAN, asr_sfc=asr, le=le)

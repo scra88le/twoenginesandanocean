@@ -22,13 +22,14 @@ test('clicking the map opens the local engine readout and chart within a second'
   expect(Date.now() - t0).toBeLessThan(1000);
   await expect(page.locator('.ro-place')).toHaveText('35.25° S, 0.25° E · 2026-10-01');
   await expect(page.locator('#readout th')).toHaveText([
-    'Fuel', 'Hot side', 'Cold side', 'Ceiling', 'Max power', 'Actual', 'Split', 'Output', 'Water', 'Humans',
+    'Fuel', 'Hot side', 'Cold side', 'Ceiling', 'Max power', 'Actual', 'Split', 'Output', 'Water', 'Engine three', 'Humans',
   ]);
   await expect(value(page, 't_emit')).toHaveText('236.00 K (−37.1 °C)');
   await expect(value(page, 't_skin')).toHaveText('300.00 K (26.9 °C)');
   await expect(value(page, 'j_opt')).toHaveText('—');
   await expect(value(page, 'j_opt')).toHaveAttribute('title', /^Ocean and sea ice/);
   await expect(value(page, 'human_q')).toHaveText('not available yet');
+  await expect(value(page, 'bio_gpp')).toHaveText('not available yet');
   await expect(page.locator('.ro-chart-title')).toHaveText('Temperature seen from space, T_e (K), 2026-09-29 to 2026-10-01');
   await expect(page.locator('.ro-chart canvas')).toHaveCount(1);
   await expect(page.locator('.pin')).toHaveCount(1);

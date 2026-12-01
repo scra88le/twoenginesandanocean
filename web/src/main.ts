@@ -18,7 +18,7 @@ import { RasterLayer } from './layers/raster';
 import { Legend } from './legend';
 import { anomalyUrl, climUrl, climUvUrl, fieldUrl, loadManifest, tileUrl, uvUrl, type LayerMeta, type Manifest } from './manifest';
 import { LayerMenu, menuGroups } from './menu';
-import { FRAMES, frameName, meanFlowText, resolveMode, availableModes, switchNote, timescaleText, type Frame, type Mode } from './modes';
+import { FRAMES, climateGap, frameName, meanFlowText, resolveMode, availableModes, switchNote, timescaleText, type Frame, type Mode } from './modes';
 import { ArrowsSwitch, ModeSwitch, OceanControls, OverlayControls, type ParticleChoice } from './overlays';
 import {
   AVG_LABELS, LIMB_CHOICES, OCEAN_LIMBS, describeLimb, hexToRgb, limbDepth, oceanCaption, oceanInfoMeta, oceanUrl, resolveAvg, resolvePart,
@@ -203,7 +203,7 @@ class App {
         const buf = await this.loadChunk(tileUrl(DATA, clim!.points!, { frame: this.frame, tx: pin.tx, ty: pin.ty }));
         const codes = pointCodes(buf, points!.fields, points!.tile, pin.k);
         if (request !== this.pinRequest) return;
-        this.readout.showTable(readoutItems(this.manifest, codes));
+        this.readout.showTable(readoutItems(this.manifest, codes, climate));
         this.readout.showFlow(flowValues(this.manifest, codes));
         document.body.dataset.readout = `${pin.tx}_${pin.ty}_${pin.k}@${this.frame}`;
       } catch {
@@ -224,7 +224,7 @@ class App {
       return;
     }
     if (request !== this.pinRequest) return;
-    this.readout.showTable(readoutItems(this.manifest, codes));
+    this.readout.showTable(readoutItems(this.manifest, codes, climate));
     this.readout.showFlow(flowValues(this.manifest, codes));
     document.body.dataset.readout = `${pin.tx}_${pin.ty}_${pin.k}@${date}`;
   }
@@ -611,6 +611,7 @@ class App {
       void this.updateReadout();
       void this.updateZonal();
     }
+    this.timebar?.setClimateLabel(meta.climate_label ?? null);
     const frame = this.frame;
     const view = mode === 'anom' ? anomalyView(meta) : meta;
     const clim = this.manifest.clim;
@@ -620,6 +621,13 @@ class App {
           : fieldUrl(DATA, this.manifest, d, layer);
     // Climate maps are indexed by frame, the others by date.
     const key = mode === 'climate' ? frame : date;
+    const gap = mode === 'climate' ? climateGap(this.manifest, layer, frame) : null;
+    if (gap) {
+      this.codes = null;
+      this.layerId = layer;
+      this.legend.showMessage(gap);
+      return;
+    }
     let field: DecodedPng;
     try {
       field = await this.load(url(key));

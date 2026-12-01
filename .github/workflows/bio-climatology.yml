@@ -1,0 +1,80 @@
+name: Biosphere climate frames
+
+# One-off, resumable (milestone 29): Climate mode for the five biosphere layers, as typical months
+# of the CAMS record (every complete month from March 2024; a calendar month needs at least two).
+# Run it by hand, and again until its log ends with "frames are up to date":
+#
+#  - CAMS goes one calendar month at a time (the ADS's limit is one queued request), waiting up to
+#    `wait_minutes` for each in turn; each month is reduced to its mean 0.5 degree fluxes and kept
+#    in the store (state/bio/clim/), so a run that is cut short loses nothing.
+#  - ERA5 monthly means of ssr and slhf for the same months (for bio_eff and bio_wue) go to the
+#    CDS, which can queue for hours: the run never waits for them, it remembers their request IDs
+#    in the store and collects them on the next run.
+#  - When both cover every complete month, the run builds the frames, their climate point chunks
+#    and series, the strip's numbers in clim/zonal/, and the manifest, last.
+#
+# It needs the ADS and CDS secrets (docs/DEPLOY.md) and the climatology and, for the humans'
+# share in the strip, the human layers, already published. A failure changes nothing published.
+# It shares the daily build's concurrency group: both write the manifest and the climate files.
+# After a new `climatology` run (which rewrites clim/clim.json), run this once with `force`.
+
+on:
+  workflow_dispatch:
+    inputs:
+      wait_minutes:
+        description: Minutes to wait for the ADS, one month at a time
+        default: "90"
+      force:
+        description: Build the frames even if they already run through the newest complete month
+        type: boolean
+        default: false
+
+concurrency:
+  group: daily-build
+  cancel-in-progress: false # never stop a run that is part-way through publishing
+
+permissions:
+  contents: read
+
+jobs:
+  frames:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      STORE_URL: ${{ vars.STORE_URL }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_ENDPOINT_URL: ${{ vars.S3_ENDPOINT_URL }}
+      AWS_DEFAULT_REGION: auto
+      ADSAPI_URL: ${{ secrets.ADSAPI_URL }}
+      ADSAPI_KEY: ${{ secrets.ADSAPI_KEY }}
+      CDSAPI_URL: ${{ secrets.CDSAPI_URL }}
+      CDSAPI_KEY: ${{ secrets.CDSAPI_KEY }}
+      BIO_MASS_BASIS: ${{ vars.BIO_MASS_BASIS }}
+      WAIT_MINUTES: ${{ inputs.wait_minutes || '90' }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - name: Check the configuration
+        run: |
+          missing=""
+          for name in STORE_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY ADSAPI_URL ADSAPI_KEY CDSAPI_URL CDSAPI_KEY; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Not set:$missing. See docs/DEPLOY.md."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/pyproject.toml
+      - run: pip install -e "./pipeline[deploy]"
+      - name: Collect, request and build the frames
+        run: |
+          df -h .
+          args=()
+          [ "$FORCE" = "true" ] && args+=(--force)
+          python -m pipeline.cli bio-climatology --store "$STORE_URL" --out out --work work --wait-minutes "$WAIT_MINUTES" "${args[@]}"
+          df -h .

@@ -18,13 +18,18 @@ from .derived import (
     E_CARBON_KJ_PER_MOL,
     H_LIFT_M,
     HEATING_BASE_K,
+    LATENT_HEAT_VAPORISATION,
+    MIN_ABSORBED_SUNLIGHT,
     MIN_SURFACE_SOLAR,
     MIN_TURBULENT_FLUX,
     NUCLEAR_EFFICIENCY,
+    PHOTOSYNTHESIS_CEILING_PCT,
+    PHOTOSYNTHESIS_CEILING_REFERENCE,
     SIGMA,
     SMOOTH_LENGTH_M,
     THERMAL_RENEWABLE_EFFICIENCY,
     USEFUL_FRACTION,
+    carbon_per_water,
 )
 
 
@@ -74,8 +79,11 @@ _BIO_ENERGY = (
 )
 _BIO_MASK = "Ocean and sea ice: the layer is land only (ERA5's land-sea mask)."
 _BIO_NO_ANOMALY = (
-    "No anomaly and no Climate mode yet: the CAMS record starts in March 2024, far short of a "
-    "1991–2020 normal."
+    "No anomaly: the CAMS record starts in March 2024, far short of a 1991–2020 normal. Climate "
+    "mode shows typical months of that record instead (each calendar month averaged over the "
+    "complete months the record has of it, at least two; the legend names the years), and it is "
+    "not a 1991–2020 mean. The ratios' Climate frames divide the same months' means of sunlight "
+    "or latent heat from ERA5, not the 1991–2020 ones."
 )
 
 _SUM = f"{_DAILY}: daily sum of hourly accumulations, divided by 86 400 s"
@@ -476,6 +484,72 @@ _TEXT: dict[str, dict[str, str | None]] = {
         ),
         mask=_BIO_MASK,
     ),
+    "bio_eff": dict(
+        summary="How much of the sunlight the surface absorbs the land's plants store as chemical free energy.",
+        source=(
+            _BIO_SOURCE + " Divided by ERA5's surface net solar radiation (ssr, "
+            + _DAILY.split(" (")[0] + ")."
+        ),
+        formula=(
+            "bio_eff = bio_gpp / asr_sfc × 100 %, the gross production over the sunlight absorbed "
+            f"at the surface; masked where less than {MIN_ABSORBED_SUNLIGHT:.0f} W m⁻² is absorbed."
+        ),
+        sign="Per cent, never negative: both parts are positive.",
+        meaning=(
+            "The third engine's efficiency, in the sense of the heat-engine layers: free energy "
+            "stored per unit of sunlight in. Over most land it is well under 1 %. The theoretical "
+            f"ceiling for a leaf is about {PHOTOSYNTHESIS_CEILING_PCT['c3']} % of total sunlight "
+            f"for C₃ plants and about {PHOTOSYNTHESIS_CEILING_PCT['c4']:.0f} % for C₄ plants "
+            f"({PHOTOSYNTHESIS_CEILING_REFERENCE}), so real canopies reach a small fraction of "
+            "it. Kleidon's explanation is not the chemistry of the leaf but transport: gas "
+            "exchange, tied to evaporation, which the maximum power of convection in Engine one "
+            "limits (see the next layer)."
+        ),
+        caveats=(
+            "Not the quantity of Zhu et al., which is net biomass over incident sunlight "
+            "(read from their abstract, at 30 °C and today's CO₂): this layer is gross production "
+            "over sunlight absorbed at the surface, so it is only a rough comparison. It is a "
+            "ratio of two modelled and reanalysed fields built on different grids; where either "
+            "is small the ratio is noisy, and a day's value can exceed the average several-fold "
+            "in a short growing season. The sunlight is taken from the published ERA5 map."
+        ),
+        mask=(
+            "Ocean and sea ice (the layer is land only), and places where the surface absorbs "
+            f"less than {MIN_ABSORBED_SUNLIGHT:.0f} W m⁻²: polar night."
+        ),
+    ),
+    "bio_wue": dict(
+        summary="Free energy stored by plants per unit of water evaporated: life held back by the other engines.",
+        source=(
+            _BIO_SOURCE + " Divided by ERA5's latent heat flux (slhf, " + _DAILY.split(" (")[0]
+            + ", sign flipped as in the Latent heat flux layer)."
+        ),
+        formula=(
+            "bio_wue = bio_gpp / le, free energy stored per unit of latent heat (both W m⁻²); "
+            f"masked where le is below {MIN_TURBULENT_FLUX:.0f} W m⁻². One kg of water evaporated "
+            f"is {LATENT_HEAT_VAPORISATION / 1e6:.2f} MJ, so a ratio of 0.05 is about "
+            f"{float(carbon_per_water(0.05)):.1f} g C per kg of water."
+        ),
+        sign="A ratio, never negative.",
+        meaning=(
+            "Kleidon's transport limit made visible. Carbon dioxide enters a leaf through the "
+            "same stomata that let water out, so photosynthesis follows evaporation; and "
+            "evaporation is held down by the maximum power of convection, Engine one's ceiling. "
+            "So the third engine runs on what the first lets through. Where the ratio is high, "
+            "life gets much free energy for little water (cool, humid, or C₄ vegetation); where "
+            "it is low, the water is lost to bare soil, wet canopies and dry air."
+        ),
+        caveats=(
+            "Latent heat is all evaporation, from soil and wet leaves as well as through the "
+            "stomata, so this is an ecosystem-scale water-use efficiency, not a leaf's. "
+            "Ratios of two fields from different models are noisy where the evaporation is small. "
+            "The latent heat is taken from the published ERA5 map."
+        ),
+        mask=(
+            "Ocean and sea ice (the layer is land only), and places where the latent heat flux "
+            f"is below {MIN_TURBULENT_FLUX:.0f} W m⁻² (deserts, polar regions)."
+        ),
+    ),
     "bio_nee": dict(
         summary="Charging the chemical battery: production minus respiration on land.",
         source=_BIO_SOURCE + " Variables: aco2gpp and aco2rec.",
@@ -605,7 +679,7 @@ _ANOM_HUMAN = (
 _NONLINEAR = ("t_emit", "carnot", "g_max", "j_ratio", "evap_frac")
 _VECTOR_IDS = ("wind10", "wind100", "jet250", "flux_e")
 _HUMAN_IDS = ("human_q", "human_work", "human_heat", "human_ratio")
-_BIO_IDS = ("bio_gpp", "bio_reco", "bio_nee")
+_BIO_IDS = ("bio_gpp", "bio_reco", "bio_nee", "bio_eff", "bio_wue")
 
 
 def _anomaly_text(lid: str) -> str:

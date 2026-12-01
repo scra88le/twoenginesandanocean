@@ -10,6 +10,12 @@ export interface InfoSection {
 /** The first clause of a mask explanation, for the legend and hover text. */
 export const maskLabel = (text: string) => text.split(/[:.](?:\s|$)/)[0]!.trim();
 
+/**
+ * The mask clause as it continues a sentence ("Grey: ocean ..."): the first letter lowercased,
+ * the rest as written, so units and symbols (W m⁻², LE, ERA5) keep their case.
+ */
+export const lowerFirst = (text: string) => (/^[A-Z][a-z]/.test(text) ? text[0]!.toLowerCase() + text.slice(1) : text);
+
 /** What the info panel needs: a layer, or an overlay with the same kind of text. */
 export type InfoSubject = Pick<LayerMeta, 'title' | 'units' | 'info'>;
 

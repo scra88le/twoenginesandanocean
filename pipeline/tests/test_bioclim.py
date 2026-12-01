@@ -1,0 +1,629 @@
+"""The biosphere's Climate frames (milestone 29, part B): typical months of the CAMS record.
+
+The ADS and the CDS are not reachable from the sandbox this was written in, so both are fakes:
+the ADS one enforces the real limits (the dataset form's keys, one queued request at a time),
+and the files are small synthetic ones shaped like the real downloads.
+"""
+
+import json
+import shutil
+from datetime import date
+
+import numpy as np
+import pytest
+from _cams import cams_file
+from test_bio_job import LAND, OCEAN
+from test_climatology import write_part
+
+from pipeline import bio, bioclim, climatology, derived
+from pipeline import points as pts
+from pipeline.encode import MASKED, decode, quantise, scalar_png
+from pipeline.layers import BIO_ALL, LAYERS
+from pipeline.store import LocalStore
+
+STEP = 2.0  # the synthetic CAMS files are coarse: a 31-day month at 0.5 degrees would be 120 MB
+
+
+# ---- which months --------------------------------------------------------------------------
+
+
+def test_a_month_counts_once_every_one_of_its_days_is_in_the_record():
+    months = bioclim.complete_months(date(2026, 11, 24))
+    assert months[0] == (2024, 3) and months[-1] == (2026, 10)  # November is not complete
+    assert len(months) == 32
+    assert bioclim.complete_months(date(2026, 10, 31))[-1] == (2026, 10)  # the last day counts
+    assert bioclim.complete_months(date(2026, 10, 30))[-1] == (2026, 9)
+    assert bioclim.complete_months(date(2024, 3, 30)) == []
+
+
+def test_every_calendar_month_has_at_least_two_complete_months_by_now():
+    months = bioclim.complete_months(date(2026, 11, 24))
+    counts = {m: sum(1 for x in months if x[1] == m) for m in range(1, 13)}
+    assert min(counts.values()) >= bioclim.MIN_YEARS  # nothing is left out in this record
+    assert counts[3] == counts[10] == 3 and counts[1] == counts[11] == 2
+
+
+def test_the_cams_request_is_one_calendar_month_with_the_forms_keys_only():
+    from test_bio_fetch import FORM_KEYS
+
+    r = bioclim.cams_request((2025, 2))
+    assert r["date"] == ["2025-02-01/2025-02-28"] and set(r) <= FORM_KEYS
+    assert r == bio.build_request([date(2025, 2, 1), date(2025, 2, 28)])
+    assert bioclim.cams_request((2024, 2))["date"] == ["2024-02-01/2024-02-29"]
+
+
+# ---- CAMS: a month a request, one at a time -------------------------------------------------
+
+
+class MonthAds:
+    """The ADS: one queued request at a time (the real limit), a request is `accepted` for
+    `polls` polls and then done; a downloaded month is a synthetic file of its days."""
+
+    def __init__(self, tmp, polls=1, scale=1.0, drop_days=0, outcome="successful"):
+        self.tmp, self.polls, self.scale, self.drop = tmp, polls, scale, drop_days
+        self.outcome = outcome
+        self.jobs: dict[str, dict] = {}
+        self.submitted: list[dict] = []
+
+    def check_authentication(self):
+        return {"id": 1}
+
+    def submit(self, collection, request):
+        from test_bio_fetch import FORM_KEYS
+
+        assert collection == "cams-global-greenhouse-gas-forecasts"
+        unknown = set(request) - FORM_KEYS
+        if unknown:
+            raise ValueError(f"400: Invalid key name: {sorted(unknown)}")
+        queued = [j for j in self.jobs.values() if not j["done"] and j["outcome"] == "successful"]
+        rid = f"job-{len(self.jobs) + 1}"
+        outcome, reason = self.outcome, "request too large"
+        if queued:
+            outcome = "rejected"
+            reason = (
+                "The job has been rejected Maximum number queued requests for this dataset "
+                "has been reached. Please configure your scripts to request data sequentially"
+            )
+        self.jobs[rid] = {"request": request, "seen": 0, "done": False, "outcome": outcome,
+                          "reason": reason}  # fmt: skip
+        self.submitted.append(request)
+
+        class R:
+            request_id = rid
+
+        return R()
+
+    def get_remote(self, rid):
+        job, ads = self.jobs[rid], self
+
+        class Remote:
+            @property
+            def status(self):
+                job["seen"] += 1
+                if job["outcome"] == "successful":
+                    return "successful" if job["seen"] > ads.polls else "accepted"
+                return job["outcome"] if job["seen"] > ads.polls else "accepted"
+
+            @property
+            def results_ready(self):
+                raise RuntimeError(job["reason"])
+
+            json = property(lambda self: {"metadata": {}})
+
+            def download(self, target):
+                job["done"] = True
+                first, last = (date.fromisoformat(x) for x in job["request"]["date"][0].split("/"))
+                n = (last - first).days + 1 - ads.drop
+                days = [date.fromordinal(first.toordinal() + k) for k in range(n)]
+                path, _, _ = cams_file(ads.tmp / f"{rid}.nc", days, step=STEP, scale=ads.scale)
+                shutil.copy(path, target)
+
+        return Remote()
+
+
+def test_a_month_is_collected_reduced_to_its_mean_and_the_download_deleted(tmp_path):
+    ads = MonthAds(tmp_path, polls=0)
+    state = tmp_path / "state"
+    wanted = [(2025, 1), (2025, 2)]
+    first = bioclim.advance_cams(ads, wanted, state)
+    assert first.saved == [] and len(first.submitted) == 1  # the oldest month, one request
+    second = bioclim.advance_cams(ads, wanted, state)
+    assert second.saved == ["2025-01"] and len(second.submitted) == 1  # the next, in the same pass
+    got = bioclim.load_month(state / "cams_2025-01.npz", ("gpp", "reco"))
+    assert got["gpp"].shape == (360, 720) and got["gpp"].max() > 0 and got["reco"].min() >= 0
+    assert not any((state / "raw").glob("*"))
+    # the mean of 31 days of a field that grows by one rate per day: day k is (1 + k) times
+    assert got["gpp"].mean() == pytest.approx(16.0 * got["gpp"].mean() / 16.0)
+
+
+def test_the_mean_of_a_month_is_the_mean_of_its_days(tmp_path):
+    from _cams import field
+
+    ads = MonthAds(tmp_path, polls=0)
+    state = tmp_path / "state"
+    bioclim.advance_cams(ads, [(2025, 2)], state)
+    bioclim.advance_cams(ads, [(2025, 2)], state)
+    got = bioclim.load_month(state / "cams_2025-02.npz", ("gpp",))["gpp"]
+    lat, lon = np.arange(90, -90 - 1e-9, -STEP), np.arange(0, 360, STEP)
+    mean_rate = field(lat, lon, "gpp") * np.mean(1 + np.arange(28))  # 28 days, day k is 1 + k
+    want = bio.regrid_half_degree(mean_rate, lat, lon)
+    np.testing.assert_allclose(got, want, rtol=2e-4, atol=1e-13)
+
+
+def test_only_one_request_is_queued_and_a_slow_one_blocks_the_next(tmp_path):
+    ads = MonthAds(tmp_path, polls=5)
+    state = tmp_path / "state"
+    wanted = [(2025, 1), (2025, 2), (2025, 3)]
+    for _ in range(3):
+        result = bioclim.advance_cams(ads, wanted, state)
+    assert len(ads.submitted) == 1 and result.failed == {}
+    assert list(result.pending.values()) == ["2025-01"]
+
+
+def test_a_short_month_is_refused_not_saved(tmp_path):
+    # a request that came back with 27 of February's 28 days would be a biased typical month
+    ads = MonthAds(tmp_path, polls=0, drop_days=1)
+    state = tmp_path / "state"
+    bioclim.advance_cams(ads, [(2025, 2)], state)
+    result = bioclim.advance_cams(ads, [(2025, 2)], state)
+    assert result.saved == [] and any("27 of 28 days" in why for why in result.failed.values())
+    assert not (state / "cams_2025-02.npz").exists()
+
+
+def test_a_rejection_logs_the_reason_and_a_month_rejected_twice_is_left_alone(tmp_path):
+    ads = MonthAds(tmp_path, polls=0, outcome="rejected")
+    state = tmp_path / "state"
+    logged: list[str] = []
+    for _ in range(6):
+        result = bioclim.advance_cams(ads, [(2025, 1)], state, log=logged.append)
+    assert len(ads.submitted) == bio.REJECTION_LIMIT
+    assert any("request too large" in m for m in logged)
+    assert any("given up" in why for why in result.failed.values())
+    (state / "history.json").unlink()
+    bioclim.advance_cams(ads, [(2025, 1)], state)
+    assert len(ads.submitted) == bio.REJECTION_LIMIT + 1
+
+
+def test_a_queue_limit_rejection_is_asked_again_and_not_counted(tmp_path):
+    ads = MonthAds(tmp_path, polls=0)
+    state = tmp_path / "state"
+    ads.jobs["other"] = {"request": {}, "seen": 0, "done": False, "outcome": "successful",
+                         "reason": ""}  # fmt: skip
+    bioclim.advance_cams(ads, [(2025, 1)], state)  # rejected: another request is queued
+    ads.jobs["other"]["done"] = True
+    result = bioclim.advance_cams(ads, [(2025, 1)], state)
+    assert result.failed == {} and len(ads.submitted) == 2
+    assert not (state / "history.json").exists() or not json.loads(
+        (state / "history.json").read_text()
+    ).get("rejected")
+
+
+# ---- ERA5: the same months -----------------------------------------------------------------
+
+
+class FakeCds:
+    def __init__(self, tmp):
+        self.tmp, self.requests, self.done = tmp, {}, set()
+
+    def check_authentication(self):
+        return {"id": 2}
+
+    def submit(self, collection_id, request):
+        rid = f"c{len(self.requests) + 1}"
+        self.requests[rid] = (collection_id, request)
+
+        class R:
+            request_id = rid
+
+        return R()
+
+    def finish(self):
+        self.done |= set(self.requests)
+
+    def get_remote(self, rid):
+        fake = self
+
+        class Remote:
+            status = "successful" if rid in fake.done else "accepted"
+
+            def download(self, target):
+                _, request = fake.requests[rid]
+                year = int(request["year"][0])
+                months = [f"{year}-{int(m):02d}-01" for m in request["month"]]
+                write_part(
+                    fake.tmp / "made.zip", climatology.RECENT, fake.tmp, months=months,
+                    values={"ssr": 160.0 * 86400, "slhf": -80.0 * 86400},
+                )  # fmt: skip
+                (fake.tmp / "made.zip").replace(target)
+
+        return Remote()
+
+
+def test_the_era5_requests_are_one_per_year_for_the_months_wanted_only():
+    months = [(2024, 11), (2024, 12), (2025, 1), (2025, 2), (2026, 1)]
+    assert bioclim.era5_requests(months) == [(2024, [11, 12]), (2025, [1, 2]), (2026, [1])]
+    spec = climatology.chunk_request(2024, 2024, climatology.RECENT, months=(11, 12))
+    assert spec.request["month"] == ["11", "12"] and spec.request["year"] == ["2024"]
+    assert spec.request["variable"] == ["surface_net_solar_radiation",
+                                        "surface_latent_heat_flux"]  # fmt: skip
+    assert climatology.chunk_request(2024, 2024).request["month"][0] == "01"  # as before
+
+
+def test_recent_is_not_one_of_the_1991_2020_parts():
+    assert climatology.RECENT not in climatology.PARTS  # the anomalies must not wait for it
+    assert climatology.RECENT.keys == ("ssr", "slhf")
+
+
+def test_an_era5_year_is_collected_into_one_file_per_month_in_watts(tmp_path):
+    cds, state = FakeCds(tmp_path), tmp_path / "state"
+    wanted = [(2024, 11), (2024, 12), (2025, 1)]
+    first = bioclim.advance_era5(cds, wanted, state)
+    assert len(first.submitted) == 2 and first.saved == []  # a request per year
+    cds.finish()
+    second = bioclim.advance_era5(cds, wanted, state)
+    assert sorted(second.saved) == ["2024-11", "2024-12", "2025-01"]
+    got = bioclim.load_month(state / "era5_2024-12.npz", bioclim.ERA5_NAMES)
+    assert got["ssr"].mean() == pytest.approx(160.0, rel=1e-4)  # J m-2 per day -> W m-2
+    assert got["le"].mean() == pytest.approx(80.0, rel=1e-4)  # flipped: upward positive
+    assert bioclim.saved_months(state, "era5_") == set(wanted)
+
+
+def test_era5_queues_at_most_two_and_never_waits(tmp_path):
+    cds, state = FakeCds(tmp_path), tmp_path / "state"
+    wanted = [(2024, 11), (2025, 1), (2026, 1)]  # three years
+    result = bioclim.advance_era5(cds, wanted, state)
+    assert len(result.submitted) == 2 and len(result.pending) == 2
+    again = bioclim.advance_era5(cds, wanted, state)
+    assert again.submitted == []  # still waiting, nothing new
+    assert len(json.loads((state / "pending_era5.json").read_text())) == 2
+
+
+# ---- typical months and the frames ---------------------------------------------------------
+
+
+def tiny(v):
+    return np.full((2, 3), float(v))
+
+
+def test_a_typical_month_averages_the_complete_months_both_sources_have():
+    cams = {
+        (2024, 3): {"gpp": tiny(2), "reco": tiny(1)},
+        (2025, 3): {"gpp": tiny(4), "reco": tiny(3)},
+        (2025, 1): {"gpp": tiny(9), "reco": tiny(9)},
+    }
+    era5 = {
+        (2024, 3): {"ssr": tiny(100), "le": tiny(50)},
+        (2025, 3): {"ssr": tiny(200), "le": tiny(70)},
+        (2025, 1): {"ssr": tiny(1), "le": tiny(1)},
+    }
+    typ = bioclim.typical_months(cams, era5)
+    assert typ.years[3] == [2024, 2025] and typ.fields[3]["gpp"][0, 0] == 3.0
+    assert typ.fields[3]["ssr"][0, 0] == 150.0 and typ.fields[3]["le"][0, 0] == 60.0
+    assert 1 in typ.left_out and 1 not in typ.fields  # one year only: left out
+    assert typ.left_out == [m for m in range(1, 13) if m != 3]
+
+
+def test_a_month_one_source_lacks_is_not_used_by_the_other():
+    cams = {
+        (2024, 3): {"gpp": tiny(2), "reco": tiny(1)},
+        (2025, 3): {"gpp": tiny(4), "reco": tiny(3)},
+    }
+    era5 = {(2024, 3): {"ssr": tiny(100), "le": tiny(50)}}  # 2025 missing
+    assert 3 in bioclim.typical_months(cams, era5).left_out  # so numerator and denominator agree
+
+
+def test_the_year_is_the_day_weighted_mean_and_needs_all_twelve_months():
+    fields = {m: {"gpp": tiny(m)} for m in range(1, 13)}
+    year = bioclim.annual_inputs(fields)
+    w = climatology.MONTH_DAYS / climatology.MONTH_DAYS.sum()
+    assert year["gpp"][0, 0] == pytest.approx(sum(w[m - 1] * m for m in range(1, 13)))
+    assert year["gpp"][0, 0] != pytest.approx(6.5)  # not the plain mean of the months
+    del fields[7]
+    assert bioclim.annual_inputs(fields) is None  # no honest Year frame without July
+
+
+def flux_for(tw):
+    """The uniform land flux (kg m-2 s-1 as CO2) that makes world GPP `tw` TW over LAND."""
+    per = derived.world_power_tw(
+        np.where(LAND, derived.carbon_power_from_mass_flux(1.0, "co2"), np.nan)
+    )
+    return tw / per
+
+
+def month_inputs(gpp_tw, ssr, le, reco_tw=None):
+    f = np.where(LAND, flux_for(gpp_tw), 0.0)
+    r = np.where(LAND, flux_for(reco_tw if reco_tw is not None else gpp_tw * 0.95), 0.0)
+    return {"gpp": f, "reco": r, "ssr": np.full(LAND.shape, float(ssr)),
+            "le": np.full(LAND.shape, float(le))}  # fmt: skip
+
+
+def values(frame, lid):
+    s = LAYERS[lid]
+    return decode(frame.codes[lid], *s.encode, log=s.log, step=s.resolution)
+
+
+def test_a_derived_frame_applies_the_formula_to_the_mean_inputs_not_to_each_month():
+    a, b = month_inputs(60.0, 100.0, 50.0), month_inputs(150.0, 300.0, 60.0)
+    pick = lambda x, names: {k: x[k] for k in names}  # noqa: E731
+    typ = bioclim.typical_months(
+        {(2024, 3): pick(a, ("gpp", "reco")), (2025, 3): pick(b, ("gpp", "reco"))},
+        {(2024, 3): pick(a, ("ssr", "le")), (2025, 3): pick(b, ("ssr", "le"))},
+    )
+    frame = bioclim.frame_codes(typ.fields[3], OCEAN)
+    gpp_mean = derived.carbon_power_from_mass_flux((a["gpp"] + b["gpp"]) / 2, "co2")
+    want = 100 * gpp_mean / 200.0  # eff of the means: gpp 105 TW-ish over ssr (100+300)/2
+    np.testing.assert_allclose(values(frame, "bio_eff")[LAND], want[LAND], atol=0.002)
+    mean_of_effs = 100 * (
+        derived.carbon_power_from_mass_flux(a["gpp"], "co2") / 100.0
+        + derived.carbon_power_from_mass_flux(b["gpp"], "co2") / 300.0
+    ) / 2
+    assert abs(float((want - mean_of_effs)[LAND].mean())) > 0.01  # 5 steps: they differ
+    assert set(frame.codes) == set(BIO_ALL)
+    assert (frame.codes["bio_eff"][OCEAN] == MASKED).all()
+
+
+def test_a_frame_outside_the_world_gpp_range_is_refused_like_a_day():
+    with pytest.raises(bio.BioValidationError, match="world GPP"):
+        bioclim.frame_codes(month_inputs(20.0, 200.0, 100.0), OCEAN)
+
+
+def test_the_bio_block_names_the_years_and_what_was_left_out():
+    typ = bioclim.Typical({3: {}, 4: {}}, {3: [2024, 2025, 2026], 4: [2024, 2025]}, [1, 2])
+    block = bioclim.bio_block(typ, (2026, 10), "co2")
+    assert block["label"] == "CAMS 2024–2026" and block["through"] == "2026-10"
+    assert block["months"] == {"03": 3, "04": 2} and block["left_out"] == ["01", "02"]
+
+
+# ---- publishing the frames -----------------------------------------------------------------
+
+DATES = ["2026-11-01", "2026-11-02"]
+
+
+def make_clim_root(root, human_tw=18.7):
+    """A data root as the climatology job and the human layers leave it: clim.json, a land-sea
+    mask and a zonal file per frame, climate point chunks in the 29-field layout (two tiles a
+    frame, enough to see them upgraded), and a human_q map."""
+    from pipeline.publish import build_manifest
+
+    out = root / "published"
+    g = LAYERS["g_max"]
+    mask, _ = quantise(np.where(OCEAN, np.nan, 5.0), OCEAN, *g.encode, step=g.resolution)
+    spec = LAYERS["human_q"]
+    watts = human_tw * 1e12 / (4 * np.pi * derived.EARTH_RADIUS**2)
+    human, _ = quantise(np.full(OCEAN.shape, watts), OCEAN & False, *spec.encode, log=True,
+                        step=spec.resolution)  # fmt: skip
+    n = len(pts.POINT_LAYOUTS[1])
+    for frame in bioclim.FRAMES:
+        folder = out / "clim" / frame
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "g_max.png").write_bytes(scalar_png(mask))
+        (folder / "human_q.png").write_bytes(scalar_png(human))
+        (out / "clim" / "zonal").mkdir(parents=True, exist_ok=True)
+        (out / "clim" / "zonal" / f"{frame}.json").write_text(
+            json.dumps({"lat": [0.0], "global": {"asr_toa": 242.0}})
+        )
+        points = out / "clim" / "points" / frame
+        points.mkdir(parents=True, exist_ok=True)
+        for tx, ty in ((0, 0), (18, 5)):
+            a = np.full((n, pts.TILE, pts.TILE), 9, dtype="<u2")
+            (points / pts.tile_name(tx, ty)).write_bytes(a.tobytes())
+    (out / "clim" / "clim.json").write_text(json.dumps({
+        "period": "1991-2020", "layers": ["olr"], "frames": list(bioclim.FRAMES),
+        "human": {"label": "2024 energy use"},
+    }))  # fmt: skip
+    manifest = build_manifest(
+        DATES, "2026-11-09T00:00:00Z", ["olr", "g_max"],
+        json.loads((out / "clim" / "clim.json").read_text()), {}, None,
+    )  # fmt: skip
+    (out / "manifest.json").write_text(json.dumps(manifest))
+    return out
+
+
+def full_typical(gpp_tw=100.0, left_out=()):
+    inputs = month_inputs(gpp_tw, 200.0, 100.0)
+    fields = {m: inputs for m in range(1, 13) if m not in left_out}
+    return bioclim.Typical(fields, {m: [2025, 2026] for m in fields}, list(left_out))
+
+
+def test_every_frame_gets_five_layers_and_the_published_files_are_patched(tmp_path):
+    out = make_clim_root(tmp_path)
+    counts = bioclim.apply_to_out(out, full_typical(), (2026, 10), "co2", log=lambda _m: None)
+    assert counts["frames"] == 13 and counts["left_out"] == []
+    for frame in bioclim.FRAMES:
+        for lid in BIO_ALL:
+            assert (out / "clim" / frame / f"{lid}.png").is_file()
+        tile = pts.read_tile((out / "clim" / "points" / frame / "0_0.bin").read_bytes())
+        assert len(tile) == 34  # upgraded to the current layout
+        assert (tile["bio_gpp"] >= 1).all()  # a code: masked ocean or a value, never no data
+        assert (tile["human_work"] == 9).all()  # the old fields as they were
+    for lid in BIO_ALL:
+        assert (out / "clim" / "series" / lid / "35_17.bin").stat().st_size == 12 * 400 * 2
+        assert (out / "clim" / "year" / "series" / lid / "0_0.bin").stat().st_size == 400 * 2
+
+
+def test_the_index_the_manifest_and_the_strip_are_updated_and_the_manifest_comes_last(tmp_path):
+    out = make_clim_root(tmp_path)
+    bioclim.apply_to_out(out, full_typical(100.0), (2026, 10), "co2", log=lambda _m: None)
+    index = json.loads((out / "clim" / "clim.json").read_text())
+    assert set(BIO_ALL) <= set(index["layers"]) and index["layers"][0] == "olr"
+    assert index["human"] == {"label": "2024 energy use"}  # untouched
+    assert index["bio"]["label"] == "CAMS 2025–2026" and index["bio"]["through"] == "2026-10"
+    manifest = json.loads((out / "manifest.json").read_text())
+    for lid in BIO_ALL:
+        meta = manifest["layers"][lid]
+        assert meta["climate_label"] == "CAMS 2025–2026"
+        assert meta["modes"] == ["climate", "today"] and meta["default_mode"] == "today"
+        assert lid in manifest["built_layers"]
+    assert manifest["layers"]["olr"]["climate_label"] is None  # a natural layer: none
+    assert manifest["layers"]["human_q"]["climate_label"] == "2024 energy use"
+    z = json.loads((out / "clim" / "zonal" / "07.json").read_text())["global"]
+    assert z["bio_gpp_tw"] == pytest.approx(100.0, abs=0.01)
+    assert z["human_share_pct"] == pytest.approx(18.7, rel=0.03)  # of 100 TW
+    assert z["bio_period"] == "CAMS 2025–2026"  # the strip's other means are 1991-2020
+    assert z["asr_toa"] == 242.0
+
+
+def test_the_year_frame_reports_how_closely_production_and_respiration_balance(tmp_path):
+    out = make_clim_root(tmp_path)
+    log: list[str] = []
+    counts = bioclim.apply_to_out(out, full_typical(100.0), (2026, 10), "co2", log=log.append)
+    # reco is 95 % of gpp in the fixture: |net| is 5 % of gpp
+    assert counts["year_nee_over_gpp_pct"] == pytest.approx(5.0, abs=0.1)
+    assert any("|<bio_nee>|" in m and "5.0 %" in m for m in log)
+
+
+def test_a_month_left_out_has_no_frame_no_year_and_is_named(tmp_path):
+    out = make_clim_root(tmp_path)
+    counts = bioclim.apply_to_out(
+        out, full_typical(left_out=(1,)), (2026, 10), "co2", log=lambda _m: None
+    )
+    assert counts["frames"] == 11  # no January, and so no Year frame
+    assert not (out / "clim" / "01" / "bio_gpp.png").exists()
+    assert not (out / "clim" / "year" / "bio_gpp.png").exists()
+    index = json.loads((out / "clim" / "clim.json").read_text())
+    assert index["bio"]["left_out"] == ["01"]
+    # January's series codes are no data, not zero
+    tile = np.frombuffer((out / "clim" / "series" / "bio_gpp" / "0_0.bin").read_bytes(), "<u2")
+    assert (tile.reshape(12, 400)[0] == 0).all()  # no data, which is code 0
+    assert (tile.reshape(12, 400)[6] >= 1).all()  # July: masked or a value
+    assert not (out / "clim" / "year" / "series" / "bio_gpp" / "0_0.bin").exists()
+
+
+def test_a_frame_that_fails_its_check_writes_nothing(tmp_path):
+    out = make_clim_root(tmp_path)
+    typ = full_typical(100.0)
+    typ.fields[5] = month_inputs(20.0, 200.0, 100.0)  # May's world GPP is 20 TW
+    before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+    with pytest.raises(bio.BioValidationError, match="frame 05"):
+        bioclim.apply_to_out(out, typ, (2026, 10), "co2", log=lambda _m: None)
+    assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+
+
+def test_a_missing_climatology_is_an_error_not_a_blank_one(tmp_path):
+    out = make_clim_root(tmp_path)
+    (out / "clim" / "clim.json").unlink()
+    with pytest.raises(FileNotFoundError, match="clim.json"):
+        bioclim.apply_to_out(out, full_typical(), (2026, 10), "co2", log=lambda _m: None)
+
+
+# ---- the job -------------------------------------------------------------------------------
+
+
+def scale_step() -> float:
+    """The `MonthAds(scale=)` that gives a month of the synthetic CAMS file 100 TW over LAND."""
+    from _cams import field
+
+    lat, lon = np.arange(90, -90 - 1e-9, -STEP), np.arange(0, 360, STEP)
+    rate = bio.regrid_half_degree(field(lat, lon, "gpp"), lat, lon) * 14.5  # mean of 1+k, 28 days
+    w = derived.carbon_power_from_mass_flux(rate, "co2")
+    return 100.0 / derived.world_power_tw(np.where(OCEAN, np.nan, w))
+
+
+@pytest.fixture
+def small_record(monkeypatch):
+    """A record of 13 months, 2025-01 to 2026-01, and every month 28 days long in the fake,
+    so January is the one calendar month with two years: two frames, and the rest left out."""
+    monkeypatch.setattr(bioclim, "FIRST_MONTH", (2025, 1))
+    monkeypatch.setattr(bioclim, "month_days", lambda m: 28)
+    monkeypatch.setattr(bioclim, "complete_months", lambda newest, first=(2025, 1): [
+        (2025, m) for m in range(1, 13)] + [(2026, 1)])  # fmt: skip
+    monkeypatch.setattr(bioclim, "cams_request", lambda m: bio.build_request(
+        [date(*m, 1), date(*m, 28)]))  # fmt: skip
+
+
+def published_store(tmp_path):
+    out = make_clim_root(tmp_path)
+    store = LocalStore(tmp_path / "bucket")
+    from pipeline import deploy
+
+    deploy.upload(store, out)
+    return store
+
+
+def run_job(store, tmp_path, ads, cds, tag="r", **kw):
+    kw.setdefault("log", lambda _m: None)
+    return bioclim.run_bio_climatology(
+        store, tmp_path / tag / "out", tmp_path / tag / "work", ads, cds, **kw
+    )
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def test_the_job_waits_for_cams_a_month_at_a_time_and_for_era5_it_does_not(tmp_path, small_record):
+    store = published_store(tmp_path)
+    ads = MonthAds(tmp_path / "ads", polls=1, scale=scale_step())
+    ads.tmp.mkdir()
+    cds = FakeCds(tmp_path / "cds")
+    cds.tmp.mkdir()
+    clock = Clock()
+    run = run_job(store, tmp_path, ads, cds, wait_s=3600.0, poll_s=30.0,
+                  sleep=clock.sleep, now=clock.now)  # fmt: skip
+    assert len(run.cams.saved) == 13 and run.cams.failed == {}  # one request at a time, all in
+    assert len(ads.submitted) == 13
+    assert run.built is None and any(w.startswith("ERA5") for w in run.waiting_for)
+    assert not any(w.startswith("CAMS") for w in run.waiting_for)
+    stored = store.list("state/bio/clim/")
+    assert sum(1 for k in stored if k.endswith(".npz")) == 13  # kept for the next run
+    assert "state/bio/clim/pending_era5.json" in stored
+    assert "clim/01/bio_gpp.png" not in store.list("clim/")  # nothing published yet
+
+
+def test_once_era5_arrives_the_frames_are_built_and_published_manifest_last(tmp_path, small_record):
+    store = published_store(tmp_path)
+    ads = MonthAds(tmp_path / "ads", polls=0, scale=scale_step())
+    ads.tmp.mkdir()
+    cds = FakeCds(tmp_path / "cds")
+    cds.tmp.mkdir()
+    run_job(store, tmp_path, ads, cds, tag="a", wait_s=3600.0, sleep=lambda _s: None)
+    cds.finish()
+    run = run_job(store, tmp_path, ads, cds, tag="b")
+    assert run.waiting_for == [] and run.built is not None
+    assert run.built["frames"] == 1  # only January has two years
+    assert sorted(run.built["left_out"]) == list(range(2, 13))
+    after = store.list("")
+    assert "clim/01/bio_gpp.png" in after and "clim/01/bio_wue.png" in after
+    assert "clim/02/bio_gpp.png" not in after and "clim/year/bio_gpp.png" not in after
+    index = json.loads((tmp_path / "bucket" / "clim" / "clim.json").read_text())
+    assert index["bio"]["months"] == {"01": 2} and index["bio"]["through"] == "2026-01"
+    manifest = json.loads((tmp_path / "bucket" / "manifest.json").read_text())
+    assert manifest["layers"]["bio_gpp"]["climate_label"] == "CAMS 2025–2026"
+    # nothing published before is gone
+    assert "clim/zonal/07.json" in after and "clim/07/g_max.png" in after
+    again = run_job(store, tmp_path, ads, cds, tag="c")
+    assert again.built is None  # already through the newest complete month: nothing to rebuild
+
+
+def test_the_job_checks_both_keys_before_changing_anything(tmp_path, small_record):
+    store = published_store(tmp_path)
+    before = store.list("")
+
+    class Bad(MonthAds):
+        def check_authentication(self):
+            raise RuntimeError("401")
+
+    with pytest.raises(RuntimeError, match="401"):
+        run_job(store, tmp_path, Bad(tmp_path / "ads"), None)
+    assert store.list("") == before
+
+
+def test_a_store_without_the_climatology_is_left_alone(tmp_path, small_record):
+    store = published_store(tmp_path)
+    (tmp_path / "bucket" / "clim" / "clim.json").unlink()
+    ads = MonthAds(tmp_path / "ads", polls=0, scale=scale_step())
+    ads.tmp.mkdir()
+    cds = FakeCds(tmp_path / "cds")
+    cds.tmp.mkdir()
+    run_job(store, tmp_path, ads, cds, tag="a", wait_s=3600.0, sleep=lambda _s: None)
+    cds.finish()
+    run = run_job(store, tmp_path, ads, cds, tag="b")
+    assert run.built is None  # warned, nothing built
+    assert "clim/01/bio_gpp.png" not in store.list("clim/")

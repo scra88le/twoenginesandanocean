@@ -72,12 +72,12 @@ MENU = (
     "wind10", "wind100",
     "net_sfc",
     "precip", "tcwv", "p_lift",
-    "bio_gpp", "bio_nee", "bio_reco",
+    "bio_gpp", "bio_nee", "bio_reco", "bio_eff", "bio_wue",
     "human_q", "human_work", "human_heat", "human_ratio",
 )  # fmt: skip
 ADVANCED = (
     "j_conv", "lh", "sh", "asr_toa", "olr", "t_emit", "diss_bl", "wind10", "wind100", "p_lift",
-    "bio_reco",
+    "bio_reco", "bio_eff", "bio_wue",
 )  # fmt: skip
 
 _W = "W m-2"
@@ -278,6 +278,32 @@ _SPECS = [
         anomaly=False,
         kind="flow",
     ),  # fmt: skip
+    # Milestone 29: the biosphere set against the other engines. Built from `bio_gpp` and the
+    # day's `asr_sfc` and `lh` in the `bio` job. The encode ranges are the physical limits
+    # (GPP up to 15 W m-2 over at least 10 W m-2 of sunlight or latent heat), not yet checked
+    # against real data (docs/DECISIONS.md, 2026-12-01).
+    LayerSpec(
+        "bio_eff",
+        "Photosynthetic efficiency",
+        6,
+        "%",
+        "viridis",
+        (0, 3),
+        (0, 50),
+        anomaly=False,
+        kind="ratio",
+    ),  # fmt: skip
+    LayerSpec(
+        "bio_wue",
+        "Free energy per unit of evaporation",
+        6,
+        "ratio",
+        "viridis",
+        (0, 0.1),
+        (0, 2),
+        anomaly=False,
+        kind="ratio",
+    ),  # fmt: skip
 ]
 
 
@@ -291,6 +317,7 @@ RESOLUTION = {
     "flux_e": 1e6, "human_q": 0.002, "human_ratio": 0.002, "net_sfc": 0.25,
     "human_work": 0.002, "human_heat": 0.002,
     "bio_gpp": 0.005, "bio_reco": 0.005, "bio_nee": 0.005,
+    "bio_eff": 0.002, "bio_wue": 0.0001,
 }  # fmt: skip
 UV_RESOLUTION = {"wind10": 0.1, "wind100": 0.1, "jet250": 0.1, "flux_e": 1e6}
 
@@ -308,8 +335,10 @@ ANOMALY_DISPLAY: dict[str, float] = {
 }  # fmt: skip
 
 
-# The land biosphere (group 6, from CAMS): Today only until milestone 29's typical months.
-BIO = ("bio_gpp", "bio_reco", "bio_nee")
+# The land biosphere (group 6, from CAMS): Today, and Climate frames of the record's typical months.
+BIO = ("bio_gpp", "bio_reco", "bio_nee")  # from CAMS alone
+BIO_DERIVED = ("bio_eff", "bio_wue")  # `bio_gpp` over the day's `asr_sfc` and `lh` (milestone 29)
+BIO_ALL = BIO + BIO_DERIVED  # everything the `bio` job builds and the ERA5 build leaves alone
 
 # Layers whose idea shows in the climatology, so they open in Climate mode (PROPOSALS-v2 F1).
 CLIMATE_FIRST = ("net_toa", "carnot", "g_max", "div_e", "net_sfc")
@@ -321,8 +350,8 @@ TODAY_ONLY = ("flux_e",)
 
 def _modes(s: LayerSpec) -> tuple[tuple[str, ...], str | None]:
     """The timescales the UI offers for a layer, and the one it opens in."""
-    if s.id in BIO:  # no record long enough for typical months yet (milestone 29)
-        return ("today",), "today"
+    if s.id in BIO_ALL:  # typical months of the CAMS record, and the days; no "Today vs normal"
+        return ("climate", "today"), "today"  # (the record is too short for a normal)
     if not s.anomaly:  # the human layers: typical months of present-day use, and the days
         return ("climate", "today"), "today"
     if s.id in CLIMATE_ONLY:
@@ -364,6 +393,7 @@ HUMAN = tuple(i for i, s in LAYERS.items() if s.group == 5)
 LATE_POINT_GENERATIONS: tuple[tuple[str, ...], ...] = (
     ("human_work", "human_heat"),  # milestone 25
     BIO,  # milestone 28
+    BIO_DERIVED,  # milestone 29
 )
 LATE_POINT_LAYERS = tuple(lid for generation in LATE_POINT_GENERATIONS for lid in generation)
 VECTOR = tuple(i for i, s in LAYERS.items() if s.uv_encode is not None)
