@@ -615,3 +615,23 @@ The first Daily build after milestone 28 merged (run 46513294685) ran `build`, `
 Fixed: `build_request` has exactly the keys the live probe's `estimate_costs` accepted (`variable`, `date`, `leadtime_hour`, `data_format`), a test pins that set, and the fake ADS in the tests now refuses any key that is not on the real form (`FORM_KEYS`, from the form the probe printed), so this class of mistake fails in CI. The probe's own drop-an-invalid-key tests were moved to other keys, because they had relied on `time` being in the default request.
 
 Still unverified against the real service: a 10-day `date` range (the probe asked for one day; `estimate_costs` costs are in fields, so 10 days is about 40 fields, far under the limit of 10 000), and everything after submission (collecting, reading a multi-day file, patching).
+
+
+## 2026-12-01: why the first bio backfill was rejected, and what changed (milestone 29, step 0)
+
+The first two real `bio` runs (46608830318, 46614446034) submitted two 10-day requests each, and every one came back `rejected` about 30–55 s later, with no reason in the log. The cause was unknown, so `pipeline.sources.inspect_cams` (Check sources, input `inspect_cams`, run 46617740789) read the ADS's side of the jobs. **Nothing is submitted by it, and it prints no account details.**
+
+**Found**
+
+- **The reason, in the ADS's words:** "The job has been rejected. Maximum number queued requests for this dataset has been reached. Please configure your scripts to request data sequentially." All four requests had it. Two requests submitted together were both rejected, so the ADS takes **one** queued request at a time for this dataset, not the two the CDS takes (`fetch.MAX_QUEUED`).
+- **Size was not the problem.** The ADS's cost estimate for 1, 2, 5 and 10 days is 4, 8, 20 and 40 against a limit of 10 000 (cost counts fields, 4 a day for the two variables at two steps). A request of 10 days is valid.
+- **Speed:** the probe's one-day jobs ran for 25–30 s after a 8–11 s wait to start.
+
+**Changed**
+
+- `bio.MAX_QUEUED` is 1. The job now **waits** for the requests one after another, up to 25 minutes (`bio --wait-minutes`, default 25; 0 never waits), polling every 30 s, instead of leaving each to the next daily run: at about a minute each, the 117-day window is a dozen requests, so one run can collect it. What is still queued when the time is up stays in `state/bio/pending.json`. CLAUDE.md's "never waits on the ADS queue" no longer holds for the bio job; the CDS fetch is unchanged.
+- A queue-limit rejection is asked for again, unchanged, and does not make the run red.
+- Any **other** failed or rejected request now logs the ADS's reason (the job's error and log lines, e-mail-like text removed: the log is public), halves the days per request from then on (`state/bio/history.json`, kept in the store, down to one day), and an identical request rejected twice is not submitted again (`bio.REJECTION_LIMIT`; delete `state/bio/history.json` in the store to try again).
+- The test fake now has the real limit (`FakeQueue(max_queued=1)` rejects the second request with the real message) and can reject requests over a size.
+
+**Tested only against fakes:** all of it; the first real run with this code is the check. Look in its log for: one `submitted` line at a time, `collected N days`, then per date the `bio DATE: world GPP ...` lines.
