@@ -69,6 +69,22 @@ export function timescaleText(mode: Mode, frame: Frame, date: string, period: st
   return date;
 }
 
+/**
+ * Why a biosphere layer has no Climate frame to show, or null: the CAMS record is short, so a
+ * calendar month with fewer than two complete months is left out, and so is the Year frame
+ * with it (docs/PROPOSALS-v3.md F16).
+ */
+export function climateGap(m: Manifest, layer: string, frame: Frame): string | null {
+  const bio = m.clim?.bio;
+  if (m.layers[layer]?.group !== 6 || !bio) return null;
+  const missing = frame === 'year' ? bio.left_out.length > 0 : bio.left_out.includes(frame);
+  if (!missing) return null;
+  const names = bio.left_out.map((f) => frameName(f as Frame)).join(', ');
+  return frame === 'year'
+    ? `No annual frame: ${names} ${bio.left_out.length > 1 ? 'have' : 'has'} fewer than two complete months in the CAMS record (${bio.period}).`
+    : `No ${frameName(frame)} frame: the CAMS record (${bio.period}) has fewer than two complete ${frameName(frame)}s.`;
+}
+
 /** The frame as it follows the period in an overlay caption: "January" or "annual mean". */
 export const meanFlowText = (f: Frame) => (f === 'year' ? 'annual mean' : frameName(f));
 

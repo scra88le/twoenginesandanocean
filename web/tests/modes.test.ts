@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { climUvUrl, type ClimMeta, type Manifest } from '../src/manifest';
 import {
-  FRAMES, availableModes, defaultMode, meanFlowText, playFrame, resolveMode, stepFrame, timescaleText,
+  FRAMES, availableModes, climateGap, defaultMode, meanFlowText, playFrame, resolveMode, stepFrame, timescaleText,
 } from '../src/modes';
 
 type M = ('climate' | 'today' | 'anom')[];
@@ -108,4 +108,26 @@ test('climate vector files are found only for layers that have them', () => {
   expect(climUvUrl('/data', clim, '07', 'jet250')).toBeNull();
   expect(climUvUrl('/data', null, '07', 'wind10')).toBeNull();
   expect(climUvUrl('/data', { ...clim, uv_file: undefined }, '07', 'wind10')).toBeNull();
+});
+
+test('the biosphere layers say why a Climate frame is missing, and say nothing otherwise', () => {
+  const bio = (left_out: string[]) =>
+    ({
+      clim: {
+        layers: ['bio_gpp', 'olr'], period: '1991-2020',
+        bio: { label: 'CAMS 2024–2026', period: '2024-03 to 2026-10', through: '2026-10', months: {}, left_out },
+      },
+      layers: { bio_gpp: { group: 6 }, olr: { group: 2 } },
+    }) as unknown as Manifest;
+  expect(climateGap(bio([]), 'bio_gpp', 'year')).toBeNull();
+  expect(climateGap(bio(['01']), 'bio_gpp', '07')).toBeNull(); // July is there
+  expect(climateGap(bio(['01']), 'bio_gpp', '01')).toMatch(/No January frame.*2024-03 to 2026-10.*fewer than two/);
+  expect(climateGap(bio(['01', '02']), 'bio_gpp', 'year')).toMatch(/No annual frame: January, February have fewer than two/);
+  expect(climateGap(bio(['01']), 'olr', '01')).toBeNull(); // not a biosphere layer
+  expect(climateGap({ clim: null, layers: { bio_gpp: { group: 6 } } } as unknown as Manifest, 'bio_gpp', '01')).toBeNull();
+});
+
+test('a biosphere layer in Climate says its own period, not 1991–2020', () => {
+  expect(timescaleText('climate', '07', '2026-10-17', '1991-2020', 'CAMS 2024–2026')).toBe('CAMS 2024–2026, typical July');
+  expect(timescaleText('climate', 'year', '2026-10-17', '1991-2020', 'CAMS 2024–2026')).toBe('CAMS 2024–2026, annual mean');
 });

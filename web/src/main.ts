@@ -18,7 +18,7 @@ import { RasterLayer } from './layers/raster';
 import { Legend } from './legend';
 import { anomalyUrl, climUrl, climUvUrl, fieldUrl, loadManifest, tileUrl, uvUrl, type LayerMeta, type Manifest } from './manifest';
 import { LayerMenu, menuGroups } from './menu';
-import { FRAMES, frameName, meanFlowText, resolveMode, availableModes, switchNote, timescaleText, type Frame, type Mode } from './modes';
+import { FRAMES, climateGap, frameName, meanFlowText, resolveMode, availableModes, switchNote, timescaleText, type Frame, type Mode } from './modes';
 import { ArrowsSwitch, ModeSwitch, OceanControls, OverlayControls, type ParticleChoice } from './overlays';
 import {
   AVG_LABELS, LIMB_CHOICES, OCEAN_LIMBS, describeLimb, hexToRgb, limbDepth, oceanCaption, oceanInfoMeta, oceanUrl, resolveAvg, resolvePart,
@@ -620,6 +620,13 @@ class App {
           : fieldUrl(DATA, this.manifest, d, layer);
     // Climate maps are indexed by frame, the others by date.
     const key = mode === 'climate' ? frame : date;
+    const gap = mode === 'climate' ? climateGap(this.manifest, layer, frame) : null;
+    if (gap) {
+      this.codes = null;
+      this.layerId = layer;
+      this.legend.showMessage(gap);
+      return;
+    }
     let field: DecodedPng;
     try {
       field = await this.load(url(key));
