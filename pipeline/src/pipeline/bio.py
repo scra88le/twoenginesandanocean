@@ -240,7 +240,11 @@ def load_saved(path: Path) -> dict[str, np.ndarray]:
 
 # Whether the source's fluxes are CO2 mass or carbon mass: CO2 (docs/DECISIONS.md, 2026-11-30)
 MASS_BASIS = "co2"
-BIO_LAYERS = ("bio_gpp", "bio_reco", "bio_nee")
+CAMS_LAYERS = ("bio_gpp", "bio_reco", "bio_nee")  # from the saved CAMS fluxes alone
+# plus the two ratios, built when the day's published `asr_sfc` and `lh` are there (milestone 29)
+OCEAN_SHAPE = (360, 720)
+BIO_LAYERS = (*CAMS_LAYERS, "bio_eff", "bio_wue")
+RATIO_INPUTS = ("asr_sfc", "lh")  # published layers `bio_eff` and `bio_wue` are divided by
 
 
 class BioValidationError(ValueError):
@@ -278,9 +282,14 @@ def day_layers(
     ocean: np.ndarray,
     basis: str | None = None,
     check: bool = True,
+    asr_sfc: np.ndarray | None = None,
+    le: np.ndarray | None = None,
 ) -> BioDay:
     """A day's `bio_gpp`, `bio_reco` and `bio_nee` codes from its saved fluxes (kg m-2 s-1,
     positive, on the 0.5 degree grid), the ocean mask (True = ocean) and the mass basis.
+
+    With the day's absorbed sunlight `asr_sfc` and latent heat flux `le` (W m-2, NaN where the
+    published map has no value) it also builds `bio_eff` and `bio_wue`: the same GPP over each.
 
     World GPP must be within `derived.BIO_RANGE_TW`, else `BioValidationError` says why: a
     non-positive total points at `SOURCE_SIGN`, and a total that would be in range under the
@@ -289,6 +298,10 @@ def day_layers(
     from .encode import quantise
     from .layers import LAYERS
 
+    if (asr_sfc is None) != (le is None):
+        raise ValueError("asr_sfc and le go together: pass both or neither")
+    if asr_sfc is not None and (np.shape(asr_sfc) != np.shape(le) or np.shape(le) != OCEAN_SHAPE):
+        raise ValueError(f"asr_sfc and le must have shape {OCEAN_SHAPE}")
     basis = basis or mass_basis()
     gpp = derived.carbon_power_from_mass_flux(fields["gpp"], basis)
     reco = derived.carbon_power_from_mass_flux(fields["reco"], basis)
@@ -322,11 +335,22 @@ def day_layers(
                 f"world GPP {total:.1f} TW is outside {lo:.0f}-{hi:.0f} TW{hint}"
             )
 
+    built = dict(zip(CAMS_LAYERS, (gpp, reco, nee), strict=True))
+    masks = {lid: ocean for lid in built}
+    if asr_sfc is not None:
+        for lid, given, ratio in (
+            ("bio_eff", np.asarray(asr_sfc, dtype="float64"), derived.photosynthetic_efficiency),
+            ("bio_wue", np.asarray(le, dtype="float64"), derived.free_energy_per_evaporation),
+        ):
+            values, masked = ratio(gpp, given)
+            built[lid] = values
+            # too little sunlight or latent heat is masked; a value the map lacks is no data
+            masks[lid] = ocean | (masked & np.isfinite(given))
     codes = {}
-    for lid, values in zip(BIO_LAYERS, (gpp, reco, nee), strict=True):
+    for lid, values in built.items():
         spec = LAYERS[lid]
-        codes[lid], clipped = quantise(values, ocean, *spec.encode, step=spec.resolution)
-        land = values[~ocean & np.isfinite(values)]
+        codes[lid], clipped = quantise(values, masks[lid], *spec.encode, step=spec.resolution)
+        land = values[~masks[lid] & np.isfinite(values)]
         stats[lid] = {
             "min": float(land.min()) if land.size else None,
             "max": float(land.max()) if land.size else None,
@@ -570,14 +594,40 @@ def _put(path: Path, data: bytes) -> None:
     os.replace(tmp, path)
 
 
-def _prepare(out: Path, work: Path, day: str, basis: str | None) -> BioDay:
-    """The day's layers from its saved fluxes and the published land-sea mask (g_max.png);
+def ratio_inputs(out: Path, day: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """The day's published `asr_sfc` and `lh` decoded to W m-2 (NaN where the map has no value
+    or is masked), or None if either PNG is not in the data root. The decoding error is far
+    below the 10 W m-2 thresholds the ratios are masked at."""
+    from .encode import decode, png_to_ints
+    from .layers import LAYERS
+
+    arrays = []
+    for lid in RATIO_INPUTS:
+        path = out / "fields" / day / f"{lid}.png"
+        if not path.is_file():
+            return None
+        spec = LAYERS[lid]
+        codes = png_to_ints(path.read_bytes())
+        arrays.append(decode(codes, *spec.encode, spec.log, spec.resolution))
+    return arrays[0], arrays[1]
+
+
+def _prepare(
+    out: Path, work: Path, day: str, basis: str | None, ratios: bool = True
+) -> BioDay:
+    """The day's layers from its saved fluxes, the published land-sea mask (g_max.png) and,
+    if they are in the data root and `ratios` is set, its published sunlight and latent heat;
     `BioValidationError` if the day fails its checks."""
     g_max = out / "fields" / day / "g_max.png"
     if not g_max.is_file():
         raise BioValidationError("no g_max.png (the land-sea mask) for the date")
     saved = work / "bio" / f"{day}.npz"
-    return day_layers(load_saved(saved), ocean_mask_from_png(g_max.read_bytes()), basis)
+    given = ratio_inputs(out, day) if ratios else None
+    asr_sfc, le = given if given is not None else (None, None)
+    return day_layers(
+        load_saved(saved), ocean_mask_from_png(g_max.read_bytes()), basis,
+        asr_sfc=asr_sfc, le=le,
+    )  # fmt: skip
 
 
 def apply_to_out(
@@ -618,17 +668,26 @@ def apply_to_out(
         patched.append(day)
         stats[day] = built.stats
         s = built.stats
+        ratios = (
+            f"; bio_eff up to {s['bio_eff']['max']:.2f} % (p99 {s['bio_eff']['p99']:.2f}), "
+            f"bio_wue up to {s['bio_wue']['max']:.3f} (p99 {s['bio_wue']['p99']:.3f})"
+            if "bio_eff" in s
+            else "; no bio_eff or bio_wue (the date has no published asr_sfc and lh)"
+        )
         log(
             f"bio {day}: world GPP {s['world_gpp_tw']:.1f} TW, respiration "
             f"{s['world_reco_tw']:.1f} TW, net {s['world_nee_tw']:+.1f} TW; "
             f"{100 * (s['negative_nee_share'] or 0):.0f} % of land cells release more than they "
-            f"store; clipped {sum(s[lid]['clipped'] for lid in BIO_LAYERS)} values; "
+            f"store; clipped {sum(s[lid]['clipped'] for lid in built.codes)} values; "
             f"largest values gpp {s['bio_gpp']['max']:.1f}, reco {s['bio_reco']['max']:.1f}, "
-            f"nee {s['bio_nee']['min']:.1f} to {s['bio_nee']['max']:.1f} W m-2"
+            f"nee {s['bio_nee']['min']:.1f} to {s['bio_nee']['max']:.1f} W m-2{ratios}"
         )
     if patched:
-        build_series(out, layers=list(BIO_LAYERS))
-        refresh_manifest(out, add_layers=list(BIO_LAYERS))  # last: the front end reads it first
+        have = [
+            lid for lid in BIO_LAYERS if any((out / "fields").glob(f"*/{lid}.png"))
+        ]  # every layer some date has: a layer no date could build is not added
+        build_series(out, layers=have)
+        refresh_manifest(out, add_layers=have)  # last: the front end reads it first
     return patched, skipped, stats
 
 
@@ -735,10 +794,16 @@ def run_bio_daily(
         )
 
     published = store.list("fields/")
+
+    def layers_wanted(d: str) -> tuple[str, ...]:
+        """What the date should have: the ratios only if its sunlight and latent heat exist."""
+        has = all(f"fields/{d}/{lid}.png" in published for lid in RATIO_INPUTS)
+        return BIO_LAYERS if has else CAMS_LAYERS
+
     candidates = [
         d for d in sorted(dates, reverse=True)
         if date.fromisoformat(d) in have
-        and (force or not all(f"fields/{d}/{lid}.png" in published for lid in BIO_LAYERS))
+        and (force or not all(f"fields/{d}/{lid}.png" in published for lid in layers_wanted(d)))
     ]  # fmt: skip
     todo: list[str] = []
     for day in candidates:
@@ -753,7 +818,7 @@ def run_bio_daily(
             continue
         store.get(mask_key, out / mask_key)
         try:
-            _prepare(out, work, day, basis)
+            _prepare(out, work, day, basis, ratios=False)  # the CAMS checks only: cheap
         except BioValidationError as e:
             run.skipped[day] = str(e)
             log(f"::warning::bio {day}: left without biosphere layers: {e}")
@@ -763,6 +828,10 @@ def run_bio_daily(
     if todo:
         keys = [k for d in todo for k in store.list(f"points/{d}/")]
         keys += [k for k in published if re.fullmatch(r"fields/[\d-]+/bio_\w+\.png", k)]
+        keys += [  # the ratios' inputs: the day's published sunlight and latent heat
+            f"fields/{d}/{lid}.png" for d in todo for lid in RATIO_INPUTS
+            if f"fields/{d}/{lid}.png" in published
+        ]
         keys += ["clim/clim.json"]
         with ThreadPoolExecutor(16) as pool:
             got = sum(pool.map(lambda k: store.get(k, out / k), keys))

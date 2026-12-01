@@ -10,6 +10,7 @@ SPEC_IDS = [
     "precip", "p_lift", "div_e", "flux_e", "human_q", "human_ratio", "net_sfc",
     "human_work", "human_heat",  # milestone 25, appended
     "bio_gpp", "bio_reco", "bio_nee",  # milestone 28, appended
+    "bio_eff", "bio_wue",  # milestone 29, appended
 ]  # fmt: skip
 
 
@@ -59,7 +60,8 @@ def test_menu_lists_every_layer_once_in_the_proposed_order():
     assert by_group[3] == ["net_sfc"]
     assert by_group[4] == ["precip", "tcwv", "p_lift"]
     assert by_group[5] == ["human_q", "human_work", "human_heat", "human_ratio"]
-    assert by_group[6] == ["bio_gpp", "bio_nee", "bio_reco"]  # the plain ones, then the advanced
+    # the plain ones, then the advanced
+    assert by_group[6] == ["bio_gpp", "bio_nee", "bio_reco", "bio_eff", "bio_wue"]
     # life sits between Water and Humans: the cascade runs water, life, humanity
     assert MENU.index("p_lift") < MENU.index("bio_gpp") < MENU.index("human_q")
     assert [LAYERS[i].menu_order for i in MENU] == list(range(len(MENU)))
@@ -68,7 +70,7 @@ def test_menu_lists_every_layer_once_in_the_proposed_order():
 def test_advanced_layers_are_the_technical_ones_and_come_after_the_plain_ones():
     assert set(ADVANCED) == {
         "j_conv", "lh", "sh", "asr_toa", "olr", "t_emit", "diss_bl", "wind10", "wind100", "p_lift",
-        "bio_reco",
+        "bio_reco", "bio_eff", "bio_wue",
     }  # fmt: skip
     assert {i for i, s in LAYERS.items() if s.advanced} == set(ADVANCED)
     for g in GROUPS:
@@ -187,7 +189,8 @@ def test_modes_agree_with_the_anomaly_and_default_is_supported():
 
 
 def test_human_layers_have_a_kind():
-    from pipeline.layers import BIO, HUMAN
+    from pipeline.layers import BIO_ALL as BIO
+    from pipeline.layers import HUMAN
 
     assert HUMAN == ("human_q", "human_ratio", "human_work", "human_heat")
     assert {lid: LAYERS[lid].kind for lid in HUMAN} == {
@@ -212,6 +215,21 @@ def test_the_biosphere_layers_are_group_6_flows_for_today_only():
         assert s.uv_encode is None and not s.log
     assert LAYERS["bio_reco"].advanced
     assert not LAYERS["bio_gpp"].advanced and not LAYERS["bio_nee"].advanced
+
+
+def test_the_two_derived_biosphere_layers_are_advanced_ratios_for_today_for_now():
+    from pipeline.layers import BIO_ALL, BIO_DERIVED, LATE_POINT_GENERATIONS
+
+    assert BIO_DERIVED == ("bio_eff", "bio_wue") and BIO_ALL == (*BIO, *BIO_DERIVED)
+    assert LATE_POINT_GENERATIONS[-1] == BIO_DERIVED  # a new point layout of 34 fields
+    for lid, units in zip(BIO_DERIVED, ("%", "ratio"), strict=True):
+        s = LAYERS[lid]
+        assert s.group == 6 and s.kind == "ratio" and s.units == units and s.advanced
+        assert s.anomaly is False and s.colour == "viridis" and not s.log
+        assert s.modes == ("today",)  # until the bio climatology publishes frames (part B)
+        assert 0 < s.resolution <= (s.display[1] - s.display[0]) / 1000
+        assert (s.encode[1] - s.encode[0]) / s.resolution <= 65_533
+    assert LAYERS["bio_eff"].display == (0, 3) and LAYERS["bio_wue"].display == (0, 0.1)
 
 
 def test_the_biosphere_scales_follow_the_proposal():

@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from .layers import BIO
+from .layers import BIO_ALL
 from .store import Store, is_gzipped
 
 MANIFEST = "manifest.json"
@@ -163,7 +163,7 @@ def download_state(
         f"fields/{d}/{layer}.png"
         for d in manifest["dates"]
         for layer in manifest["built_layers"]
-        if layer not in BIO
+        if layer not in BIO_ALL
     ]
     n_maps = _download(store, scalars, out, workers)
     n_dates = len(manifest["dates"])
