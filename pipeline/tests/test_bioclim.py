@@ -287,9 +287,9 @@ def tiny(v):
 
 def test_a_typical_month_averages_the_complete_months_both_sources_have():
     cams = {
-        (2024, 3): {"gpp": tiny(2), "reco": tiny(1)},
-        (2025, 3): {"gpp": tiny(4), "reco": tiny(3)},
-        (2025, 1): {"gpp": tiny(9), "reco": tiny(9)},
+        (2024, 3): {"gpp": tiny(2), "reco": tiny(1), "nee": tiny(1)},
+        (2025, 3): {"gpp": tiny(4), "reco": tiny(3), "nee": tiny(1)},
+        (2025, 1): {"gpp": tiny(9), "reco": tiny(9), "nee": tiny(1)},
     }
     era5 = {
         (2024, 3): {"ssr": tiny(100), "le": tiny(50)},
@@ -305,8 +305,8 @@ def test_a_typical_month_averages_the_complete_months_both_sources_have():
 
 def test_a_month_one_source_lacks_is_not_used_by_the_other():
     cams = {
-        (2024, 3): {"gpp": tiny(2), "reco": tiny(1)},
-        (2025, 3): {"gpp": tiny(4), "reco": tiny(3)},
+        (2024, 3): {"gpp": tiny(2), "reco": tiny(1), "nee": tiny(1)},
+        (2025, 3): {"gpp": tiny(4), "reco": tiny(3), "nee": tiny(1)},
     }
     era5 = {(2024, 3): {"ssr": tiny(100), "le": tiny(50)}}  # 2025 missing
     assert 3 in bioclim.typical_months(cams, era5).left_out  # so numerator and denominator agree
@@ -330,10 +330,13 @@ def flux_for(tw):
     return tw / per
 
 
-def month_inputs(gpp_tw, ssr, le, reco_tw=None):
+def month_inputs(gpp_tw, ssr, le, reco_tw=None, nee_tw=None):
+    """Mean inputs of one calendar month. The net exchange is CAMS's own, 5 % of production by
+    default: not production minus respiration (which is 2 % here), so the tests can tell."""
     f = np.where(LAND, flux_for(gpp_tw), 0.0)
-    r = np.where(LAND, flux_for(reco_tw if reco_tw is not None else gpp_tw * 0.95), 0.0)
-    return {"gpp": f, "reco": r, "ssr": np.full(LAND.shape, float(ssr)),
+    r = np.where(LAND, flux_for(reco_tw if reco_tw is not None else gpp_tw * 0.98), 0.0)
+    n = np.where(LAND, flux_for(nee_tw if nee_tw is not None else gpp_tw * 0.05), 0.0)
+    return {"gpp": f, "reco": r, "nee": n, "ssr": np.full(LAND.shape, float(ssr)),
             "le": np.full(LAND.shape, float(le))}  # fmt: skip
 
 
@@ -346,7 +349,7 @@ def test_a_derived_frame_applies_the_formula_to_the_mean_inputs_not_to_each_mont
     a, b = month_inputs(60.0, 100.0, 50.0), month_inputs(150.0, 300.0, 60.0)
     pick = lambda x, names: {k: x[k] for k in names}  # noqa: E731
     typ = bioclim.typical_months(
-        {(2024, 3): pick(a, ("gpp", "reco")), (2025, 3): pick(b, ("gpp", "reco"))},
+        {(2024, 3): pick(a, ("gpp", "reco", "nee")), (2025, 3): pick(b, ("gpp", "reco", "nee"))},
         {(2024, 3): pick(a, ("ssr", "le")), (2025, 3): pick(b, ("ssr", "le"))},
     )
     frame = bioclim.frame_codes(typ.fields[3], OCEAN)
@@ -467,7 +470,7 @@ def test_the_year_frame_reports_how_closely_production_and_respiration_balance(t
     out = make_clim_root(tmp_path)
     log: list[str] = []
     counts = bioclim.apply_to_out(out, full_typical(100.0), (2026, 10), "co2", log=log.append)
-    # reco is 95 % of gpp in the fixture: |net| is 5 % of gpp
+    # CAMS's own net exchange is 5 % of production in the fixture (gpp - reco would be 2 %)
     assert counts["year_nee_over_gpp_pct"] == pytest.approx(5.0, abs=0.1)
     assert any("|<bio_nee>|" in m and "5.0 %" in m for m in log)
 

@@ -22,8 +22,10 @@ from pipeline import bio, derived
 
 def test_the_sources_signs_are_the_ones_the_ads_returned():
     # positive downward: GPP into the plants (+), respiration out to the air (-)
-    assert bio.SOURCE_SIGN == {"gpp": +1.0, "reco": -1.0}
-    assert bio.NETCDF_NAMES == {"gpp": "aco2gpp", "reco": "aco2rec"}
+    # and CAMS's net exchange, positive downward like production: positive where the land takes
+    # up more than it gives off, which is what `bio_nee` means
+    assert bio.SOURCE_SIGN == {"gpp": +1.0, "reco": -1.0, "nee": +1.0}
+    assert bio.NETCDF_NAMES == {"gpp": "aco2gpp", "reco": "aco2rec", "nee": "aco2nee"}
 
 
 # ---- day totals --------------------------------------------------------------------------
@@ -38,6 +40,7 @@ def test_each_day_is_step_24_minus_step_0_over_a_day_with_the_sign_applied(tmp_p
         # stored positive in the direction the title names: respiration's sign is flipped once
         np.testing.assert_allclose(got[d]["gpp"], rates[("gpp", k)], rtol=1e-4, atol=1e-12)
         np.testing.assert_allclose(got[d]["reco"], rates[("reco", k)], rtol=1e-4, atol=1e-12)
+        np.testing.assert_allclose(got[d]["nee"], rates[("nee", k)], rtol=1e-4, atol=1e-12)
         assert got[d]["gpp"].min() >= 0 and got[d]["reco"].min() >= 0
 
 
@@ -87,13 +90,15 @@ def test_a_missing_variable_lists_what_the_file_has(tmp_path):
 
 
 def test_a_variable_is_found_by_its_long_name_when_the_short_name_differs(tmp_path):
-    path, rates, _ = cams_file(tmp_path / "c.nc", names=("var228081", "var228082"))
+    path, rates, _ = cams_file(tmp_path / "c.nc", names=("var228081", "var228082", "var228080"))
     ds = xr.open_dataset(path).load()
     ds["var228081"].attrs["long_name"] = "Accumulated Carbon Dioxide Gross Primary Production"
     ds["var228082"].attrs["long_name"] = "Accumulated Carbon Dioxide Ecosystem Respiration"
+    ds["var228080"].attrs["long_name"] = "Accumulated Carbon Dioxide Net Ecosystem Exchange"
     ds.to_netcdf(tmp_path / "renamed.nc")
     ((_, fields),) = bio.read_chunk(tmp_path / "renamed.nc")
     np.testing.assert_allclose(fields["reco"], rates[("reco", 0)], rtol=1e-4, atol=1e-12)
+    np.testing.assert_allclose(fields["nee"], rates[("nee", 0)], rtol=1e-4, atol=1e-12)
 
 
 # ---- onto the 0.5 degree grid ------------------------------------------------------------
@@ -167,10 +172,10 @@ def test_cells_with_no_source_flux_stay_zero_not_missing():
 
 def test_a_saved_day_reads_back_as_it_was_written(tmp_path):
     rng = np.random.default_rng(1)
-    fields = {k: rng.random((360, 720)).astype("float64") * 1e-8 for k in ("gpp", "reco")}
+    fields = {k: rng.random((360, 720)).astype("float64") * 1e-8 for k in ("gpp", "reco", "nee")}
     bio.save_day(tmp_path / "2026-11-20.npz", fields)
     back = bio.load_saved(tmp_path / "2026-11-20.npz")
-    assert set(back) == {"gpp", "reco"}
+    assert set(back) == {"gpp", "reco", "nee"}
     for k in fields:
         np.testing.assert_allclose(back[k], fields[k], rtol=1e-6)  # float32 on disk
 
@@ -180,9 +185,16 @@ def test_a_saved_day_is_small_enough_to_keep_for_a_year(tmp_path):
     lon = np.arange(0, 360, 0.5)
     land = (np.abs(lat)[:, None] < 60) & ((lon[None, :] % 90) < 40)
     src = np.where(land, 2e-8, 0.0)
-    fields = {k: bio.regrid_half_degree(src, lat, lon) for k in ("gpp", "reco")}
+    fields = {k: bio.regrid_half_degree(src, lat, lon) for k in ("gpp", "reco", "nee")}
     bio.save_day(tmp_path / "d.npz", fields)
-    assert (tmp_path / "d.npz").stat().st_size < 1_500_000  # 365 of them: under about 0.5 GB
+    assert (tmp_path / "d.npz").stat().st_size < 2_200_000  # 365 of them: under about 0.8 GB
+
+
+def test_a_saved_day_of_the_old_layout_without_nee_is_refused_not_guessed(tmp_path):
+    # before milestone 29 a day held only gpp and reco, and bio_nee was their difference
+    bio.save_day(tmp_path / "d.npz", {"gpp": np.zeros((360, 720)), "reco": np.zeros((360, 720))})
+    with pytest.raises(ValueError, match="nee"):
+        bio.load_saved(tmp_path / "d.npz")
 
 
 def test_a_saved_day_missing_a_field_is_an_error(tmp_path):

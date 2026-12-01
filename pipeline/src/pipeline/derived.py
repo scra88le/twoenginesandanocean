@@ -835,9 +835,11 @@ def carbon_power_from_mass_flux(kg_per_m2_per_s, basis: str = "co2"):
 
 
 def net_ecosystem_exchange(gpp, reco):
-    """`bio_nee` = `bio_gpp` - `bio_reco`: positive where the land stores free energy (charges the
-    chemical battery), negative where it spends more than it makes. Both inputs are positive
-    in the direction their names say (the loader's job), so nothing is negated here."""
+    """GPP - respiration, W m-2: positive where the land stores more free energy than it
+    spends. Not `bio_nee` (that is CAMS's own net exchange; this difference came to about
+    -40 TW in November, in the first real runs, which cannot be the land's net): a check that
+    the two agree in pattern, and the log's `world_balance_tw`. Both inputs are positive in
+    the direction their names say (the loader's job), so nothing is negated here."""
     return np.asarray(gpp, dtype="float64") - np.asarray(reco, dtype="float64")
 
 
