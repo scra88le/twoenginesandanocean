@@ -647,3 +647,49 @@ def test_the_log_line_names_the_net_the_difference_and_the_cells_below_zero(tmp_
     (line,) = [m for m in logged if m.startswith("bio 2026-11-01:")]
     assert "net (CAMS aco2nee)" in line and "GPP - respiration" in line
     assert "lowest and highest" in line and "below zero" in line and "clipped" in line
+
+
+# ---- complete months belong to the climate job's downloads (2026-12-02) -----------------------
+
+
+def test_the_daily_job_asks_only_for_the_month_that_is_still_going():
+    assert bio.climate_owns_before(date(2026, 11, 24)) == date(2026, 11, 1)
+    assert bio.climate_owns_before(date(2026, 11, 1)) == date(2026, 11, 1)
+    # the last day of a month completes it: the next day is the first the daily job asks for
+    assert bio.climate_owns_before(date(2026, 11, 30)) == date(2026, 12, 1)
+    assert bio.climate_owns_before(date(2026, 12, 31)) == date(2027, 1, 1)
+    assert bio.climate_owns_before(date(2024, 2, 29)) == date(2024, 3, 1)  # a leap year
+
+
+def requested_days(ads):
+    out = set()
+    for request in ads.submitted:
+        first, last = (date.fromisoformat(x) for x in request["date"][0].split("/"))
+        out |= {date.fromordinal(o) for o in range(first.toordinal(), last.toordinal() + 1)}
+    return out
+
+
+def test_dates_in_a_complete_month_are_left_to_the_climate_job(tmp_path):
+    store = make_published(tmp_path, dates=["2026-10-30", "2026-10-31", "2026-11-01", "2026-11-02"])
+    ads = Ads(tmp_path / "ads", polls_until_done=0)
+    logged: list[str] = []
+    run(store, tmp_path, ads, log=logged.append)
+    assert requested_days(ads) == {date(2026, 11, 1), date(2026, 11, 2)}  # not October's two
+    assert any("2 dates before 2026-11-01" in m and "bio-climatology" in m for m in logged)
+
+
+def test_when_the_newest_date_completes_a_month_the_daily_job_has_nothing_to_ask_for(tmp_path):
+    store = make_published(tmp_path, dates=["2026-10-30", "2026-10-31"])
+    ads = Ads(tmp_path / "ads", polls_until_done=0)
+    run(store, tmp_path, ads)
+    assert ads.submitted == []  # October is complete: the climate job's days
+
+
+def test_days_the_climate_job_saved_are_patched_like_any_other(tmp_path):
+    # the climate job writes `state/bio/v2/{date}.npz` (the same layout), and the daily job,
+    # which does not ask for those dates, patches them from the store
+    store = make_published(tmp_path, dates=["2026-10-30", "2026-10-31"])
+    save_state(store, tmp_path, "2026-10-30", 100.0)
+    ads = Ads(tmp_path / "ads", polls_until_done=0)
+    result, _, _ = run(store, tmp_path, ads)
+    assert result.patched == ["2026-10-30"] and ads.submitted == []

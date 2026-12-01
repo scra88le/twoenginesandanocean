@@ -43,25 +43,47 @@ def test_every_calendar_month_has_at_least_two_complete_months_by_now():
     assert counts[3] == counts[10] == 3 and counts[1] == counts[11] == 2
 
 
-def test_the_cams_request_is_one_calendar_month_with_the_forms_keys_only():
+def test_the_cams_request_is_a_span_of_whole_months_with_the_forms_keys_only():
     from test_bio_fetch import FORM_KEYS
 
-    r = bioclim.cams_request((2025, 2))
+    r = bioclim.cams_request([(2025, 2)])
     assert r["date"] == ["2025-02-01/2025-02-28"] and set(r) <= FORM_KEYS
     assert r == bio.build_request([date(2025, 2, 1), date(2025, 2, 28)])
-    assert bioclim.cams_request((2024, 2))["date"] == ["2024-02-01/2024-02-29"]
+    assert bioclim.cams_request([(2024, 2)])["date"] == ["2024-02-01/2024-02-29"]
+    six = bioclim.cams_request([(2025, m) for m in range(3, 9)])
+    assert six["date"] == ["2025-03-01/2025-08-31"] and len(six["variable"]) == 3
 
 
-# ---- CAMS: a month a request, one at a time -------------------------------------------------
+def test_missing_months_are_planned_as_runs_of_consecutive_months_newest_first():
+    months = [(2024, 3), (2024, 4), (2024, 11), (2024, 12), (2025, 1), (2025, 2), (2025, 3)]
+    spans = bioclim.plan_spans(months, span=3)
+    assert spans == [[(2025, 1), (2025, 2), (2025, 3)], [(2024, 11), (2024, 12)],
+                     [(2024, 3), (2024, 4)]]  # fmt: skip
+    record = bioclim.complete_months(date(2026, 11, 24))
+    six = bioclim.plan_spans(record)  # the default: 6 months
+    assert [len(x) for x in six] == [6, 6, 6, 6, 6, 2] and six[0][-1] == (2026, 10)
+    assert bioclim.SPAN_MONTHS == 6 and len(six) == 6  # 32 requests became 6
+    assert bioclim.plan_spans([]) == []
+
+
+def test_a_span_has_a_key_that_reads_back():
+    months = [(2024, 11), (2024, 12), (2025, 1)]
+    assert bioclim.span_key(months) == "2024-11..2025-01"
+    assert bioclim.parse_span("2024-11..2025-01") == months
+    assert bioclim.span_key([(2025, 3)]) == "2025-03"
+    assert bioclim.parse_span("2025-03") == [(2025, 3)]
+
+
+# ---- CAMS: a span of months a request, one at a time ---------------------------------------
 
 
 class MonthAds:
     """The ADS: one queued request at a time (the real limit), a request is `accepted` for
     `polls` polls and then done; a downloaded month is a synthetic file of its days."""
 
-    def __init__(self, tmp, polls=1, scale=1.0, drop_days=0, outcome="successful"):
+    def __init__(self, tmp, polls=1, scale=1.0, drop_days=0, outcome="successful", max_days=None):
         self.tmp, self.polls, self.scale, self.drop = tmp, polls, scale, drop_days
-        self.outcome = outcome
+        self.outcome, self.max_days = outcome, max_days  # a request over `max_days` is rejected
         self.jobs: dict[str, dict] = {}
         self.submitted: list[dict] = []
 
@@ -78,6 +100,9 @@ class MonthAds:
         queued = [j for j in self.jobs.values() if not j["done"] and j["outcome"] == "successful"]
         rid = f"job-{len(self.jobs) + 1}"
         outcome, reason = self.outcome, "request too large"
+        first, last = (date.fromisoformat(x) for x in request["date"][0].split("/"))
+        if self.max_days is not None and (last - first).days + 1 > self.max_days:
+            outcome, reason = "rejected", f"request too large: over {self.max_days} days"
         if queued:
             outcome = "rejected"
             reason = (
@@ -121,33 +146,57 @@ class MonthAds:
         return Remote()
 
 
-def test_a_month_is_collected_reduced_to_its_mean_and_the_download_deleted(tmp_path):
+def jan_feb(ads, state, **kw):
+    """Two passes: submit the span of January and February 2025, then collect it."""
+    wanted = [(2025, 1), (2025, 2)]
+    first = bioclim.advance_cams(ads, wanted, state, **kw)
+    return first, bioclim.advance_cams(ads, wanted, state, **kw)
+
+
+def test_a_span_is_one_request_and_every_month_in_it_is_saved_and_the_download_deleted(tmp_path):
     ads = MonthAds(tmp_path, polls=0)
     state = tmp_path / "state"
-    wanted = [(2025, 1), (2025, 2)]
-    first = bioclim.advance_cams(ads, wanted, state)
-    assert first.saved == [] and len(first.submitted) == 1  # the oldest month, one request
-    second = bioclim.advance_cams(ads, wanted, state)
-    assert second.saved == ["2025-01"] and len(second.submitted) == 1  # the next, in the same pass
-    got = bioclim.load_month(state / "cams_2025-01.npz", ("gpp", "reco"))
-    assert got["gpp"].shape == (360, 720) and got["gpp"].max() > 0 and got["reco"].min() >= 0
+    first, second = jan_feb(ads, state)
+    assert first.saved == [] and len(first.submitted) == 1 and len(ads.submitted) == 1
+    assert ads.submitted[0]["date"] == ["2025-01-01/2025-02-28"]  # both months, one request
+    assert sorted(second.saved) == ["2025-01", "2025-02"] and second.failed == {}
+    for m in ("2025-01", "2025-02"):
+        got = bioclim.load_month(state / f"cams_{m}.npz", ("gpp", "reco", "nee"))
+        assert got["gpp"].shape == (360, 720) and got["gpp"].max() > 0 and got["reco"].min() >= 0
     assert not any((state / "raw").glob("*"))
-    # the mean of 31 days of a field that grows by one rate per day: day k is (1 + k) times
-    assert got["gpp"].mean() == pytest.approx(16.0 * got["gpp"].mean() / 16.0)
 
 
-def test_the_mean_of_a_month_is_the_mean_of_its_days(tmp_path):
+def test_the_mean_of_each_month_in_a_span_is_the_mean_of_its_own_days(tmp_path):
     from _cams import field
 
     ads = MonthAds(tmp_path, polls=0)
     state = tmp_path / "state"
-    bioclim.advance_cams(ads, [(2025, 2)], state)
-    bioclim.advance_cams(ads, [(2025, 2)], state)
-    got = bioclim.load_month(state / "cams_2025-02.npz", ("gpp",))["gpp"]
+    jan_feb(ads, state)
     lat, lon = np.arange(90, -90 - 1e-9, -STEP), np.arange(0, 360, STEP)
-    mean_rate = field(lat, lon, "gpp") * np.mean(1 + np.arange(28))  # 28 days, day k is 1 + k
-    want = bio.regrid_half_degree(mean_rate, lat, lon)
-    np.testing.assert_allclose(got, want, rtol=2e-4, atol=1e-13)
+    base = field(lat, lon, "gpp")
+    # the file's day k (counted from 2025-01-01) is (1 + k) times the base rate
+    for m, ks in (("2025-01", range(0, 31)), ("2025-02", range(31, 59))):
+        got = bioclim.load_month(state / f"cams_{m}.npz", ("gpp",))["gpp"]
+        want = bio.regrid_half_degree(base * np.mean([1 + k for k in ks]), lat, lon)
+        np.testing.assert_allclose(got, want, rtol=2e-4, atol=1e-13)
+
+
+def test_the_published_dates_days_come_out_of_the_same_download(tmp_path):
+    from _cams import field
+
+    ads = MonthAds(tmp_path, polls=0)
+    state = tmp_path / "state"
+    window = {date(2025, 1, 5), date(2025, 2, 10), date(2025, 2, 11)}
+    have = {date(2025, 2, 11)}  # already in the store: not saved again
+    first, second = jan_feb(ads, state, window_days=window, have_days=have)
+    assert sorted(second.days) == ["2025-01-05", "2025-02-10"]
+    assert sorted(p.name for p in (state / "days").glob("*.npz")) == [
+        "2025-01-05.npz", "2025-02-10.npz"]  # fmt: skip
+    lat, lon = np.arange(90, -90 - 1e-9, -STEP), np.arange(0, 360, STEP)
+    day = bio.load_saved(state / "days" / "2025-02-10.npz")  # the file's day 40: 41 times the base
+    want = bio.regrid_half_degree(field(lat, lon, "gpp") * 41, lat, lon)
+    np.testing.assert_allclose(day["gpp"], want, rtol=2e-4, atol=1e-13)
+    assert set(day) == {"gpp", "reco", "nee"}  # what the daily job reads, in its own layout
 
 
 def test_only_one_request_is_queued_and_a_slow_one_blocks_the_next(tmp_path):
@@ -155,29 +204,54 @@ def test_only_one_request_is_queued_and_a_slow_one_blocks_the_next(tmp_path):
     state = tmp_path / "state"
     wanted = [(2025, 1), (2025, 2), (2025, 3)]
     for _ in range(3):
-        result = bioclim.advance_cams(ads, wanted, state)
+        result = bioclim.advance_cams(ads, wanted, state, span=1)
     assert len(ads.submitted) == 1 and result.failed == {}
-    assert list(result.pending.values()) == ["2025-01"]
+    assert list(result.pending.values()) == ["2025-03"]  # the newest first
 
 
-def test_a_short_month_is_refused_not_saved(tmp_path):
-    # a request that came back with 27 of February's 28 days would be a biased typical month
+def test_a_month_short_of_days_is_not_saved_but_the_others_in_the_span_are(tmp_path):
+    # the last day of the span missing: February has 27 of its 28 days, January is whole
     ads = MonthAds(tmp_path, polls=0, drop_days=1)
     state = tmp_path / "state"
-    bioclim.advance_cams(ads, [(2025, 2)], state)
-    result = bioclim.advance_cams(ads, [(2025, 2)], state)
-    assert result.saved == [] and any("27 of 28 days" in why for why in result.failed.values())
+    first, second = jan_feb(ads, state)
+    assert second.saved == ["2025-01"]
+    assert any("2025-02 not saved: 27 of 28 days" in why for why in second.failed.values())
     assert not (state / "cams_2025-02.npz").exists()
+    # February alone is asked for again (the second pass already did), and when that comes back
+    # short too it is given up, not asked for for ever
+    assert len(ads.submitted) == 2 and ads.submitted[1]["date"] == ["2025-02-01/2025-02-28"]
+    third = bioclim.advance_cams(ads, [(2025, 1), (2025, 2)], state)
+    assert third.submitted == [] and len(ads.submitted) == 2
+    assert any("2025-02 not saved" in why for why in third.failed.values())
+    fourth = bioclim.advance_cams(ads, [(2025, 1), (2025, 2)], state)
+    assert any("given up" in why for why in fourth.failed.values()) and not fourth.submitted
 
 
-def test_a_rejection_logs_the_reason_and_a_month_rejected_twice_is_left_alone(tmp_path):
+def test_a_rejection_halves_the_months_per_request_and_the_reason_is_logged(tmp_path):
+    ads = MonthAds(tmp_path, polls=0, max_days=40)  # a span of 6 months is too large for it
+    state = tmp_path / "state"
+    wanted = [(2025, m) for m in range(1, 7)]
+    logged: list[str] = []
+    sizes = []
+    for _ in range(12):
+        bioclim.advance_cams(ads, wanted, state, log=logged.append)
+        if ads.submitted:
+            first, last = ads.submitted[-1]["date"][0].split("/")
+            sizes.append((date.fromisoformat(last) - date.fromisoformat(first)).days + 1)
+    # 6 months, rejected; then the newest 3 (Apr-Jun), rejected too
+    assert sizes[0] == 181 and sizes[1] == 91
+    assert max(sizes[2:]) <= 40  # then single months, which fit
+    assert json.loads((state / "history.json").read_text())["span_months"] == 1
+    assert any("request too large" in m for m in logged)
+    assert len(list(state.glob("cams_*.npz"))) == 6  # and all six months arrived
+
+
+def test_a_span_rejected_twice_is_left_alone_until_the_history_is_deleted(tmp_path):
     ads = MonthAds(tmp_path, polls=0, outcome="rejected")
     state = tmp_path / "state"
-    logged: list[str] = []
     for _ in range(6):
-        result = bioclim.advance_cams(ads, [(2025, 1)], state, log=logged.append)
+        result = bioclim.advance_cams(ads, [(2025, 1)], state)
     assert len(ads.submitted) == bio.REJECTION_LIMIT
-    assert any("request too large" in m for m in logged)
     assert any("given up" in why for why in result.failed.values())
     (state / "history.json").unlink()
     bioclim.advance_cams(ads, [(2025, 1)], state)
@@ -530,8 +604,8 @@ def small_record(monkeypatch):
     monkeypatch.setattr(bioclim, "month_days", lambda m: 28)
     monkeypatch.setattr(bioclim, "complete_months", lambda newest, first=(2025, 1): [
         (2025, m) for m in range(1, 13)] + [(2026, 1)])  # fmt: skip
-    monkeypatch.setattr(bioclim, "cams_request", lambda m: bio.build_request(
-        [date(*m, 1), date(*m, 28)]))  # fmt: skip
+    monkeypatch.setattr(bioclim, "cams_request", lambda ms: bio.build_request(
+        [date(*ms[0], 1), date(*ms[-1], 28)]))  # fmt: skip
 
 
 def published_store(tmp_path):
@@ -545,6 +619,7 @@ def published_store(tmp_path):
 
 def run_job(store, tmp_path, ads, cds, tag="r", **kw):
     kw.setdefault("log", lambda _m: None)
+    kw.setdefault("span", 1)  # the fixture's months are 28 days long: only a month at a time fits
     return bioclim.run_bio_climatology(
         store, tmp_path / tag / "out", tmp_path / tag / "work", ads, cds, **kw
     )
@@ -630,3 +705,25 @@ def test_a_store_without_the_climatology_is_left_alone(tmp_path, small_record):
     run = run_job(store, tmp_path, ads, cds, tag="b")
     assert run.built is None  # warned, nothing built
     assert "clim/01/bio_gpp.png" not in store.list("clim/")
+
+
+def test_the_job_saves_the_published_dates_days_for_the_daily_layers(tmp_path, small_record):
+    store = published_store(tmp_path)
+    # publish two January 2026 dates instead: they are in a month the record asks for
+    manifest_path = tmp_path / "bucket" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["dates"] = ["2026-01-05", "2026-01-06"]
+    manifest_path.write_text(json.dumps(manifest))
+    ads = MonthAds(tmp_path / "ads", polls=0, scale=scale_step())
+    ads.tmp.mkdir()
+    run = run_job(store, tmp_path, ads, None, wait_s=3600.0, sleep=lambda _s: None)
+    assert sorted(run.cams.days) == ["2026-01-05", "2026-01-06"]
+    kept = store.list(bio.DAYS_PREFIX)
+    assert f"{bio.DAYS_PREFIX}2026-01-05.npz" in kept and f"{bio.DAYS_PREFIX}2026-01-06.npz" in kept
+    # nothing else is in the daily job's folder, and it reads back as a saved day
+    assert len(kept) == 2
+    got = bio.load_saved(tmp_path / "bucket" / bio.DAYS_PREFIX / "2026-01-06.npz")
+    assert set(got) == {"gpp", "reco", "nee"} and got["gpp"].max() > got["nee"].max() >= 0
+    # a second run, with those days in the store, does not save them again
+    again = run_job(store, tmp_path, ads, None, tag="again", wait_s=3600.0, sleep=lambda _s: None)
+    assert again.cams.days == []

@@ -16,7 +16,9 @@ name: Daily build
 # request runs for under a minute but waits in the ADS's shared queue for 5 minutes to nearly 4
 # hours (2026-12-01), so the job waits for the one it submitted for 25 minutes on the schedule
 # and `bio_wait` by hand (--wait-minutes), and a request still queued then is remembered in the
-# store (state/bio/pending.json) and collected by a later run. Requests are 30 days each.
+# store (state/bio/pending.json) and collected by a later run. Requests are 30 days each, and
+# only for the month that is still going: the days of complete months come out of the downloads
+# of the Biosphere climate frames workflow, which saves them as it goes.
 # Each run patches at most 15 dates. A failure here leaves every date published without these
 # layers, never the other way round.
 # Skipped, with a notice, until the ADS secrets are set.

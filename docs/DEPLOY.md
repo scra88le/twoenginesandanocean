@@ -159,8 +159,10 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
   newest first), waits for it for at most 25 minutes on the schedule (`--wait-minutes`; the Daily
   build's `bio_wait` input sets it by hand, at most 120, but a long wait is a gamble: one of 90
   minutes found nothing), and a request still queued then is kept in `state/bio/pending.json` for
-  the next run, which collects it and submits the next. The scheduled runs do the work, one
-  request each at best; the window is about five requests, so expect days, not hours. Each day's 0.5° fluxes (production, respiration and the net exchange `bio_nee` is) are
+  the next run, which collects it and submits the next. The daily job asks only for the days of the
+  month that is still going; **the days of complete months come from the Biosphere climate frames
+  workflow** (below), which saves them while it reduces its downloads, so that is the backfill of
+  the window: run it first. Each day's 0.5° fluxes (production, respiration and the net exchange `bio_nee` is) are
   saved in `state/bio/v2/{date}.npz`; `state/bio/patched.json` marks the dates built with the
   current definition of the layers. Then it patches up to `bio_days` (15) published dates that lack a layer
   they could have, newest first, from the saved day and the date's own published `asr_sfc` and
@@ -175,9 +177,14 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
 - **The biosphere's Climate frames** (milestone 29) are a one-off: Actions → Biosphere climate frames
   → Run workflow, **and again until its log ends "frames are up to date"**. It needs the ADS and CDS
   secrets and the climatology already published (and the human layers, for the humans' share in the
-  strip). CAMS goes one calendar month at a time (the run waits for it); ERA5 `ssr` and `slhf` for
-  the same months go to the CDS, which can queue for hours, so the run does not wait for them: it
-  remembers their request IDs in the store and collects them on the next run. When both cover every
+  strip). CAMS goes in spans of up to six calendar months a request (the record of 32 months is six
+  requests; the ADS takes one queued request at a time and its queue, from minutes to hours, is what
+  takes the time), the run waits up to `wait_minutes` for the one it submitted, and the same download
+  also gives the published dates' days, which the daily layers are then patched from. ERA5 `ssr` and
+  `slhf` for the same months go to the CDS, which can queue for hours, so the run does not wait for
+  them: it remembers their request IDs in the store and collects them on the next run. A request
+  the ADS rejects for any reason but its queue limit halves the span (`--span-months` sets the
+  start, 6); a month that comes back short of days is asked for again and then given up. When both cover every
   complete month the run builds the 13 frames and publishes them, manifest last. A new complete
   month makes the next run rebuild them; after a new `climatology` run, use `force`.
 - **The human layers** (the technosphere, milestones 24–25) come from grids kept in the store

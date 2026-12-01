@@ -8,6 +8,7 @@ long names (docs/DECISIONS.md, 2026-11-30); the GRIB short names are not confirm
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import re
@@ -633,6 +634,19 @@ PATCH_VERSION = 2
 MAX_DATES = 15  # dates patched per run: each rewrites its 648 point chunks
 
 
+def climate_owns_before(newest: date) -> date:
+    """The first day the daily job requests. The days of every complete calendar month come out
+    of the climate job's downloads (`bioclim`, which saves the published dates' days as it
+    reduces its spans), so asking for them here would queue a second request for the ADS's one
+    slot and fetch the same days twice: the daily job asks only for the days of the month that
+    is still going. `newest` is the newest published date, and a month whose last day it is
+    counts as complete (`bioclim.complete_months`)."""
+    last = calendar.monthrange(newest.year, newest.month)[1]
+    if newest.day == last:
+        return date(newest.year + (newest.month == 12), newest.month % 12 + 1, 1)
+    return newest.replace(day=1)
+
+
 def _put(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -920,7 +934,11 @@ def run_bio_daily(
     patched_before = _load_patched(store, state)
 
     if client is not None:
-        wanted = [date.fromisoformat(d) for d in dates]
+        first = climate_owns_before(date.fromisoformat(max(dates)))
+        wanted = [date.fromisoformat(d) for d in dates if date.fromisoformat(d) >= first]
+        left = len(dates) - len(wanted)
+        if left:
+            log(f"bio: the {left} dates before {first} are for bio-climatology's downloads")
         deadline = now() + wait_s
         run.fetch = FetchResult()
         while True:

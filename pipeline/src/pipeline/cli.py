@@ -121,6 +121,12 @@ def build_parser() -> argparse.ArgumentParser:
         "ERA5 is never waited for: run again later)",
     )
     bioclim_p.add_argument(
+        "--span-months",
+        type=int,
+        default=None,
+        help="months per CAMS request (default 6: about 1.6 GB; halved if the ADS rejects it)",
+    )
+    bioclim_p.add_argument(
         "--basis", choices=("co2", "carbon"), default=None, help="as for `bio`"
     )
     bioclim_p.add_argument(
@@ -356,6 +362,7 @@ def _bio_climatology(args: argparse.Namespace) -> int:
     run = bioclim.run_bio_climatology(
         open_store(args.store), args.out, args.work, bio.client(), cds_client(),
         args.basis, args.force, args.wait_minutes * 60, log=log,
+        span=args.span_months or bioclim.SPAN_MONTHS,
     )  # fmt: skip
     failed = {**(run.cams.failed if run.cams else {}), **(run.era5.failed if run.era5 else {})}
     for key, why in failed.items():

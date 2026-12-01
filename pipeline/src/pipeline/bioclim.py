@@ -7,9 +7,11 @@ the legend says so. The Year frame is day-weighted like the other Year frames.
 
 A one-off, resumable job (`bio-climatology`, never waits on a queue for long):
 
-1. CAMS, one calendar month a request, one request queued at a time (the ADS's limit): each is
-   reduced to the month's mean 0.5 degree fluxes (`state/bio/clim/sums_{YYYY-MM}.npz`) and the
-   download deleted. A month that comes back short of days is refused.
+1. CAMS, a span of up to six calendar months a request, one request queued at a time (the ADS's
+   limit, and its queue is what takes the time: see `SPAN_MONTHS`): each month in a download is
+   reduced to its mean 0.5 degree fluxes (`state/bio/clim/cams_{YYYY-MM}.npz`) and the download
+   deleted. A month that comes back short of days is not saved. The same pass saves the
+   published dates' own days (`state/bio/v2/`), which is how the daily layers are backfilled.
 2. ERA5 monthly means of `ssr` and `slhf` (`climatology.RECENT`, merged by key) for the same
    months, so the derived frames' numerator and denominator cover the same period; one request
    per year for the months still missing, reduced to `state/bio/clim/era5_{YYYY-MM}.npz`.
@@ -98,8 +100,9 @@ def _pending(path: Path) -> dict[str, str]:
 @dataclass
 class Advance:
     saved: list[str] = field(default_factory=list)  # months reduced and saved this pass
+    days: list[str] = field(default_factory=list)  # window days saved this pass (CAMS only)
     submitted: list[str] = field(default_factory=list)  # request IDs
-    pending: dict[str, str] = field(default_factory=dict)  # request ID -> month(s)
+    pending: dict[str, str] = field(default_factory=dict)  # request ID -> its month(s)
     failed: dict[str, str] = field(default_factory=dict)  # why, per request or month
 
 
@@ -107,31 +110,119 @@ def saved_months(state: Path, prefix: str) -> set[Month]:
     return {parse_key(p.stem.removeprefix(prefix)) for p in state.glob(f"{prefix}*.npz")}
 
 
-# ---- CAMS: one calendar month a request ---------------------------------------------------
+# ---- CAMS: a span of months a request -----------------------------------------------------
+
+# Months per request. A CAMS request runs for under a minute but waits in the ADS's shared queue
+# for 5 minutes to nearly 4 hours, and only one may be queued (docs/DECISIONS.md, 2026-12-02),
+# so the time to fetch the record is the number of requests: 6 months is 6 fields a day, about 9
+# MB a day, so about 1.6 GB and about 1 100 of the limit of 10 000 fields, and the record of 32
+# months is 6 requests instead of 32. A rejection for a reason other than the queue limit halves it.
+SPAN_MONTHS = 6
 
 
-def cams_request(month: Month) -> dict:
-    first = date(*month, 1)
-    return bio.build_request([first, date(*month, month_days(month))])
+def next_month(month: Month) -> Month:
+    return (month[0] + 1, 1) if month[1] == 12 else (month[0], month[1] + 1)
 
 
-def reduce_cams_month(path: Path, month: Month) -> dict[str, np.ndarray]:
-    """A downloaded month -> its mean 0.5 degree fluxes `{"gpp", "reco"}` (kg m-2 s-1, the
-    source's mass basis, positive: `bio.SOURCE_SIGN` is applied by the reader). Every day of
-    the month must be there: a month with missing days would be a biased "typical month"."""
+def span_key(months: list[Month]) -> str:
+    """"2025-03..2025-08" for six months, "2025-03" for one."""
+    return key(months[0]) if len(months) == 1 else f"{key(months[0])}..{key(months[-1])}"
+
+
+def parse_span(text: str) -> list[Month]:
+    first, _, last = text.partition("..")
+    out = [parse_key(first)]
+    while out[-1] != parse_key(last or first):
+        out.append(next_month(out[-1]))
+    return out
+
+
+def plan_spans(missing: list[Month], span: int = SPAN_MONTHS) -> list[list[Month]]:
+    """Missing months -> requests: runs of consecutive months, at most `span` each, newest
+    first (the recent days are the ones the daily layers wait for), each in date order."""
+    spans: list[list[Month]] = []
+    for month in sorted(set(missing), reverse=True):
+        last = spans[-1] if spans else None
+        if last is not None and next_month(month) == last[0] and len(last) < span:
+            last.insert(0, month)
+        else:
+            spans.append([month])
+    return spans
+
+
+def cams_request(months: list[Month]) -> dict:
+    """The request for whole `months`, which must be consecutive."""
+    first = date(*months[0], 1)
+    return bio.build_request([first, date(*months[-1], month_days(months[-1]))])
+
+
+@dataclass
+class Reduced:
+    months: list[Month] = field(default_factory=list)  # whole months saved
+    days: list[date] = field(default_factory=list)  # window days saved
+    problems: dict[str, str] = field(default_factory=dict)  # month -> why it was not saved
+
+
+def reduce_cams_span(
+    path: Path,
+    months: list[Month],
+    state: Path,
+    window_days: frozenset[date] | set[date] = frozenset(),
+    have_days: frozenset[date] | set[date] = frozenset(),
+    days_dir: Path | None = None,
+) -> Reduced:
+    """A downloaded span in one pass over its days. Each of `months` whose every day is in the
+    file becomes `cams_{YYYY-MM}.npz`: its mean 0.5 degree fluxes `{"gpp", "reco", "nee"}`
+    (kg m-2 s-1, the source's mass basis, positive: `bio.SOURCE_SIGN` is applied by the reader).
+    A month with missing days is not saved, since it would be a biased "typical month", and is
+    reported in `problems`. The same pass saves each day of `window_days` that is not in
+    `have_days` as a 0.5 degree day in `days_dir` (what `bio.save_day` writes), so the daily
+    layers' backfill comes out of the same download and costs no request of its own."""
     lat, lon = bio.chunk_grid(path)
+    wanted = set(months)
+    out = Reduced()
+    done: set[Month] = set()
+    current: Month | None = None
     total: dict[str, np.ndarray] = {}
-    days: set[date] = set()
+    count = 0
+
+    def finish() -> None:
+        nonlocal current, total, count
+        if current is None:
+            return
+        if count == month_days(current):
+            # the regrid is linear: averaging first and regridding once is the same and much faster
+            fields = {k: bio.regrid_half_degree(v / count, lat, lon) for k, v in total.items()}
+            save_month(state / f"cams_{key(current)}.npz", fields, count)
+            out.months.append(current)
+        else:
+            out.problems[key(current)] = f"{count} of {month_days(current)} days in the file"
+        done.add(current)
+        current, total, count = None, {}, 0
+
     for day, fields in bio.read_chunk(path):
-        if (day.year, day.month) != month:
-            raise ValueError(f"{day} is not in {key(month)}")
-        days.add(day)
+        month = (day.year, day.month)
+        if month not in wanted:
+            continue  # a day that was not asked for
+        if month != current:
+            finish()
+            if month in done:
+                raise ValueError(f"the days of {key(month)} are not together in the file")
+            current = month
+        count += 1
         for k, v in fields.items():
             total[k] = total.get(k, 0.0) + v
-    if len(days) != month_days(month):
-        raise ValueError(f"{key(month)}: {len(days)} of {month_days(month)} days in the file")
-    # the regrid is linear, so averaging first and regridding once is the same and 30 times faster
-    return {k: bio.regrid_half_degree(v / len(days), lat, lon) for k, v in total.items()}
+        if days_dir is not None and day in window_days and day not in have_days:
+            bio.save_day(
+                days_dir / f"{day.isoformat()}.npz",
+                {k: bio.regrid_half_degree(v, lat, lon) for k, v in fields.items()},
+            )
+            out.days.append(day)
+    finish()
+    for month in months:
+        if month not in done:
+            out.problems[key(month)] = "no days in the file"
+    return out
 
 
 def save_month(path: Path, fields: dict[str, np.ndarray], days: int) -> None:
@@ -157,12 +248,17 @@ def advance_cams(
     state: Path,
     log: Callable[[str], None] = lambda _m: None,
     max_queued: int = CAMS_MAX_QUEUED,
+    span: int = SPAN_MONTHS,
+    window_days: frozenset[date] | set[date] = frozenset(),
+    have_days: frozenset[date] | set[date] = frozenset(),
 ) -> Advance:
     """One step for the CAMS months: collect a finished request (reduce, save, delete the
-    download), forget a failed one with the ADS's reason in the log, and submit the oldest
-    month still missing while fewer than `max_queued` are queued. Like `bio.advance`, never
-    waits; a month the ADS rejected `bio.REJECTION_LIMIT` times is left alone (delete
-    `history.json` in the store to try again)."""
+    download), forget a failed one with the ADS's reason in the log, and submit the newest span
+    of months still missing while fewer than `max_queued` are queued. Like `bio.advance`, never
+    waits. A request rejected for any reason but the queue limit halves the months per request
+    from then on (`history.json`, down to one), and the same span rejected
+    `bio.REJECTION_LIMIT` times is left alone (delete `history.json` in the store to try
+    again). Window days in the downloads are saved in `state/days/` (see `reduce_cams_span`)."""
     state.mkdir(parents=True, exist_ok=True)
     (state / "raw").mkdir(exist_ok=True)
     pending_path, history_path = state / "pending.json", state / "history.json"
@@ -172,7 +268,8 @@ def advance_cams(
     result = Advance()
 
     for rid in list(pending):
-        month = parse_key(pending[rid])
+        months = parse_span(pending[rid])
+        label = span_key(months)
         try:
             remote = client.get_remote(rid)
             status = remote.status
@@ -183,24 +280,40 @@ def advance_cams(
             path = state / "raw" / f"{rid}.nc"
             try:
                 remote.download(str(path))
-                fields = reduce_cams_month(path, month)
-                save_month(state / f"cams_{key(month)}.npz", fields, month_days(month))
-                result.saved.append(key(month))
-                log(f"bio-clim {rid}: collected {key(month)}")
-            except Exception as e:  # noqa: BLE001 - expired, unreadable or short: ask again
-                result.failed[rid] = f"{key(month)} not collected: {type(e).__name__}: {e}"
+                got = reduce_cams_span(
+                    path, months, state, window_days, have_days, state / "days"
+                )
+                result.saved += [key(m) for m in got.months]
+                result.days += [d.isoformat() for d in got.days]
+                for month, why in got.problems.items():
+                    result.failed[f"{rid}:{month}"] = f"{month} not saved: {why}"
+                    # a month that comes back short is asked for again, as a request of its own,
+                    # but not for ever: it counts like a rejection (the ADS may truly lack a day)
+                    entry = rejected.setdefault(month, {"n": 0})
+                    entry.update(n=entry["n"] + 1, status="short", reason=why)
+                    _write_json(history_path, history)
+                log(
+                    f"bio-clim {rid}: collected {label}: {len(got.months)} months, "
+                    f"{len(got.days)} window days"
+                )
+            except Exception as e:  # noqa: BLE001 - expired or unreadable: ask again
+                result.failed[rid] = f"{label} not collected: {type(e).__name__}: {e}"
                 log(f"bio-clim {rid}: {result.failed[rid]}")
             finally:
                 path.unlink(missing_ok=True)
         elif status in bio._FAILED:
             reason = bio.failure_reason(remote)
-            log(f"bio-clim {rid}: {status} ({key(month)}): {reason}")
+            log(f"bio-clim {rid}: {status} ({label}): {reason}")
             if bio._QUEUE_LIMIT.search(reason):
-                log(f"bio-clim {rid}: the ADS's queue limit; asking for {key(month)} again")
+                log(f"bio-clim {rid}: the ADS's queue limit; asking for {label} again")
             else:
-                entry = rejected.setdefault(key(month), {"n": 0})
+                entry = rejected.setdefault(label, {"n": 0})
                 entry.update(n=entry["n"] + 1, status=status, reason=reason[:300])
-                result.failed[rid] = f"{key(month)} {status}: {reason}"
+                if len(months) > 1:  # the size is the likeliest cause: half as many months
+                    history["span_months"] = min(
+                        history.get("span_months", span), len(months) // 2
+                    )
+                result.failed[rid] = f"{label} {status}: {reason}"
                 _write_json(history_path, history)
         else:
             continue
@@ -208,29 +321,31 @@ def advance_cams(
         _write_json(pending_path, pending)
 
     have = saved_months(state, "cams_")
-    queued = {parse_key(v) for v in pending.values()}
-    for month in sorted(m for m in wanted if m not in have | queued):
+    queued = {m for text in pending.values() for m in parse_span(text)}
+    size = max(1, min(span, history.get("span_months", span)))
+    for months in plan_spans([m for m in wanted if m not in have | queued], size):
         if len(pending) >= max_queued:
             break
-        tried = rejected.get(key(month), {})
+        label = span_key(months)
+        tried = rejected.get(label, {})
         if tried.get("n", 0) >= bio.REJECTION_LIMIT:
-            result.failed[key(month)] = (
-                f"given up: the ADS rejected {key(month)} {tried['n']} times "
+            result.failed[label] = (
+                f"given up: the ADS rejected {label} {tried['n']} times "
                 f"({tried.get('reason', 'no reason')}); delete state/bio/clim/history.json "
                 "in the store to try again"
             )
-            log(f"bio-clim {key(month)}: {result.failed[key(month)]}")
+            log(f"bio-clim {label}: {result.failed[label]}")
             continue
         try:
-            remote = client.submit(bio.ADS_COLLECTION, cams_request(month))
+            remote = client.submit(bio.ADS_COLLECTION, cams_request(months))
         except Exception as e:  # noqa: BLE001 - probably shared: stop for this run
-            result.failed[key(month)] = f"not submitted: {type(e).__name__}: {e}"
-            log(f"bio-clim {key(month)}: {result.failed[key(month)]}")
+            result.failed[label] = f"not submitted: {type(e).__name__}: {e}"
+            log(f"bio-clim {label}: {result.failed[label]}")
             break
-        pending[remote.request_id] = key(month)
+        pending[remote.request_id] = label
         _write_json(pending_path, pending)
         result.submitted.append(remote.request_id)
-        log(f"bio-clim {remote.request_id}: submitted {key(month)}")
+        log(f"bio-clim {remote.request_id}: submitted {label} ({len(months)} months)")
     _write_json(pending_path, pending)
     result.pending = dict(pending)
     return result
@@ -530,11 +645,15 @@ class ClimRun:
 
 
 def _sync_up(store, state: Path, log) -> None:
-    """Put the state files (sums, pending, history) in the store: before anything is built, so
-    a later failure loses no download."""
+    """Put the state files (sums, pending, history) and the window days the downloads gave
+    (`state/days/`, to the daily layers' `bio.DAYS_PREFIX`) in the store: before anything is
+    built, so a later failure loses no download."""
     for path in sorted(state.glob("*")):
         if path.is_file() and path.suffix in (".npz", ".json"):
             store.put(STATE_PREFIX + path.name, path)
+    for path in sorted((state / "days").glob("*.npz")):
+        store.put(bio.DAYS_PREFIX + path.name, path)
+        path.unlink()  # the runner is gone afterwards: the store has it
 
 
 def run_bio_climatology(
@@ -550,6 +669,7 @@ def run_bio_climatology(
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.monotonic,
     log: Callable[[str], None] = lambda _m: None,
+    span: int = SPAN_MONTHS,
 ) -> ClimRun:
     """One resumable pass of the one-off job; run it until `waiting_for` is empty.
 
@@ -582,12 +702,23 @@ def run_bio_climatology(
     state.mkdir(parents=True, exist_ok=True)
     for k in store.list(STATE_PREFIX):
         store.get(k, state / k.removeprefix(STATE_PREFIX))
+    # The published dates' days come out of the same downloads: the daily job leaves the days of
+    # complete months to this job (`bio.climate_owns_before`), so it needs no request of its own.
+    window = {date.fromisoformat(d) for d in dates}
+    stored_days = {
+        date.fromisoformat(k.removeprefix(bio.DAYS_PREFIX).removesuffix(".npz"))
+        for k in store.list(bio.DAYS_PREFIX) if k.endswith(".npz")
+    }  # fmt: skip
 
     if ads is not None:
         deadline = now() + wait_s
         run.cams = Advance()
         while True:
-            step = advance_cams(ads, wanted, state, log)
+            step = advance_cams(
+                ads, wanted, state, log, span=span, window_days=window, have_days=stored_days
+            )
+            stored_days |= {date.fromisoformat(d) for d in step.days}
+            run.cams.days += step.days
             run.cams.saved += step.saved
             run.cams.submitted += step.submitted
             run.cams.failed.update(step.failed)
