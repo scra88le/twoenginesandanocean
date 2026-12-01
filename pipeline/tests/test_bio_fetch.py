@@ -167,12 +167,14 @@ def test_a_first_pass_submits_at_most_two_requests_newest_first_and_does_not_wai
     assert all(j.seen == 0 for j in ads.jobs.values())  # nothing was polled: it just submitted
 
 
-def test_a_request_asks_for_the_two_fluxes_over_its_days_and_nothing_else(tmp_path):
+def test_a_request_asks_for_the_three_fluxes_over_its_days_and_nothing_else(tmp_path):
     ads = FakeQueue(tmp_path)
     bio.advance(ads, days(date(2026, 11, 1), 3), tmp_path / "state")
     (request,) = ads.submitted
     assert request == bio.build_request(days(date(2026, 11, 1), 3))
-    assert "net_ecosystem_exchange" not in json.dumps(request)
+    assert len(request["variable"]) == 3  # production, respiration and the net exchange
+    assert "net_ecosystem_exchange" in json.dumps(request)  # `bio_nee` is CAMS's own
+    assert "coefficient" not in json.dumps(request)  # the probe's extra is not asked for
 
 
 def test_the_pending_requests_are_remembered_on_disk(tmp_path):

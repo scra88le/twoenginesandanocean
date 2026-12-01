@@ -96,15 +96,17 @@ def make_published(
 
 
 def save_state(store: LocalStore, root, day: str, scale: float, basis_world_tw=None) -> None:
-    """Put a saved day (`state/bio/{day}.npz`) in the store: a land flux of `scale` times a base."""
+    """Put a saved day (`state/bio/v2/{day}.npz`) in the store: a land flux of `scale` times a
+    base. The net exchange is CAMS's own, 0.1 of production: not production minus respiration
+    (0.2), so a layer built from the wrong one shows."""
     base = np.where(LAND, 1.0, 0.0)
     per = scale / derived.world_power_tw(
         np.where(OCEAN, np.nan, derived.carbon_power_from_mass_flux(base, "co2"))
     )
-    fields = {"gpp": base * per * 1.0, "reco": base * per * 0.8}
+    fields = {"gpp": base * per * 1.0, "reco": base * per * 0.8, "nee": base * per * 0.1}
     path = root / "tmp" / f"{day}.npz"
     bio.save_day(path, fields)
-    store.put(f"state/bio/{day}.npz", path)
+    store.put(f"{bio.DAYS_PREFIX}{day}.npz", path)
 
 
 class Ads(FakeQueue):
@@ -182,7 +184,7 @@ def test_point_chunks_are_upgraded_and_keep_their_old_fields(tmp_path):
     assert len(other) == 29 * 20 * 20 * 2
 
 
-def test_the_layers_are_land_only_free_energy_and_nee_is_gpp_minus_reco(tmp_path):
+def test_the_layers_are_land_only_free_energy_and_nee_is_camss_own(tmp_path):
     store = make_published(tmp_path)
     save_state(store, tmp_path, "2026-11-01", 100.0)
     run(store, tmp_path)
@@ -193,8 +195,9 @@ def test_the_layers_are_land_only_free_energy_and_nee_is_gpp_minus_reco(tmp_path
     from pipeline.encode import decode
 
     v = {k: decode(px[k], *LAYERS[k].encode, step=LAYERS[k].resolution) for k in BIO}
-    net = (v["bio_gpp"] - v["bio_reco"])[LAND]
-    np.testing.assert_allclose(v["bio_nee"][LAND], net, atol=0.011)
+    # CAMS's own net exchange (0.1 of production here), not production minus respiration (0.2)
+    np.testing.assert_allclose(v["bio_nee"][LAND], 0.1 * v["bio_gpp"][LAND], atol=0.011)
+    assert not np.allclose(v["bio_nee"][LAND], (v["bio_gpp"] - v["bio_reco"])[LAND], atol=0.05)
     world = derived.world_power_tw(np.where(OCEAN, np.nan, v["bio_gpp"]))
     assert world == pytest.approx(100, rel=0.01)
     # a point chunk's field holds the same codes as the PNG
@@ -274,8 +277,8 @@ def test_force_rebuilds_from_the_saved_days_with_another_mass_basis(tmp_path):
         np.where(OCEAN, np.nan, derived.carbon_power_from_mass_flux(base, "carbon"))
     )
     path = tmp_path / "tmp" / "2026-11-01.npz"
-    bio.save_day(path, {"gpp": base * per, "reco": base * per * 0.9})
-    store.put("state/bio/2026-11-01.npz", path)
+    bio.save_day(path, {"gpp": base * per, "reco": base * per * 0.9, "nee": base * per * 0.05})
+    store.put(f"{bio.DAYS_PREFIX}2026-11-01.npz", path)
     result, _, _ = run(store, tmp_path, tag="co2")
     assert result.patched == [] and "mass basis" in result.skipped["2026-11-01"]
     result, _, _ = run(store, tmp_path, tag="carbon", basis="carbon")
@@ -291,8 +294,9 @@ def test_saved_days_older_than_the_window_are_deleted_from_the_store(tmp_path):
     save_state(store, tmp_path, "2026-11-01", 100.0)
     save_state(store, tmp_path, "2026-09-15", 100.0)  # before the oldest published date
     run(store, tmp_path)
-    keys = store.list("state/bio/")
-    assert "state/bio/2026-11-01.npz" in keys and "state/bio/2026-09-15.npz" not in keys
+    keys = store.list(bio.DAYS_PREFIX)
+    assert f"{bio.DAYS_PREFIX}2026-11-01.npz" in keys
+    assert f"{bio.DAYS_PREFIX}2026-09-15.npz" not in keys
 
 
 # ---- asking the ADS across runs ----------------------------------------------------------
@@ -316,9 +320,9 @@ def test_the_second_run_collects_saves_the_days_and_publishes_the_layers(tmp_pat
     result, _, _ = run(store, tmp_path, ads, tag="two")
     assert sorted(result.fetch.saved) == [date.fromisoformat(d) for d in DATES]
     assert sorted(result.patched) == DATES
-    keys = store.list("state/bio/")
+    keys = store.list(bio.DAYS_PREFIX)
     for d in DATES:
-        assert f"state/bio/{d}.npz" in keys
+        assert f"{bio.DAYS_PREFIX}{d}.npz" in keys
     assert json.loads((tmp_path / "bucket" / "state" / "bio" / "pending.json").read_text()) == {}
 
 
@@ -335,7 +339,10 @@ def test_saved_days_and_pending_requests_reach_the_store_before_any_layer_and_th
     puts = recording.puts
     first_layer = next(i for i, k in enumerate(puts) if k.startswith("fields/"))
     assert puts.index("state/bio/pending.json") < first_layer
-    assert puts[-1] == "manifest.json" and puts.count("manifest.json") == 1
+    assert puts.count("manifest.json") == 1
+    published = [k for k in puts if not k.startswith("state/")]
+    assert published[-1] == "manifest.json"  # the manifest is the last of the published data
+    assert puts[-1] == "state/bio/patched.json"  # and only then is the date marked as done
 
 
 def test_bad_credentials_change_nothing(tmp_path):
@@ -422,7 +429,7 @@ def test_with_a_wait_the_requests_go_one_after_another_inside_one_run(tmp_path):
     assert len(ads.submitted) == 3  # one day each, one at a time
     assert sorted(result.patched) == DATES  # collected and patched in the same run
     assert result.fetch.failed == {} and clock.t > 0
-    assert set(f"state/bio/{d}.npz" for d in DATES) <= set(store.list("state/bio/"))
+    assert set(f"{bio.DAYS_PREFIX}{d}.npz" for d in DATES) <= set(store.list(bio.DAYS_PREFIX))
 
 
 def test_the_wait_is_bounded_and_what_is_still_queued_is_left_for_the_next_run(tmp_path):
@@ -559,3 +566,84 @@ def test_a_date_without_a_zonal_file_is_still_patched_and_says_so(tmp_path):
     assert result.patched == ["2026-11-01"]
     assert any("zonal/2026-11-01.json" in m for m in logged)
     assert not any(k.startswith("zonal/") for k in store.list("zonal/"))
+
+
+# ---- the net exchange is CAMS's own: old saved days, old layers, and the state folder -----------
+
+
+def old_day(store, root, day):
+    """A saved day as milestone 28 wrote it: `state/bio/{day}.npz`, production and respiration
+    only, and no `nee`."""
+    base = np.where(LAND, 1.0, 0.0)
+    per = 100.0 / derived.world_power_tw(
+        np.where(OCEAN, np.nan, derived.carbon_power_from_mass_flux(base, "co2"))
+    )
+    path = root / "tmp" / f"old-{day}.npz"
+    bio.save_day(path, {"gpp": base * per, "reco": base * per * 0.8})
+    store.put(f"state/bio/{day}.npz", path)
+
+
+def test_saved_days_of_the_old_layout_are_deleted_and_asked_for_again(tmp_path):
+    store = make_published(tmp_path)
+    for d in DATES:
+        old_day(store, tmp_path, d)
+    ads = Ads(tmp_path / "ads", polls_until_done=0)
+    logged: list[str] = []
+    result, _, _ = run(store, tmp_path, ads, log=logged.append)
+    assert result.patched == []  # a day without nee cannot make bio_nee, and is not guessed at
+    assert result.fetch.submitted  # the days are requested again, for the three fluxes
+    keys = store.list("state/bio/")
+    assert not [k for k in keys if k.count("/") == 2 and k.endswith(".npz")]  # old ones gone
+    assert any("old layout" in m for m in logged)
+
+
+def test_the_climate_job_s_month_sums_in_the_state_folder_do_not_trip_the_daily_job(tmp_path):
+    # `bioclim` keeps `state/bio/clim/cams_YYYY-MM.npz`: listing `state/bio/` for saved days
+    # would try to read "clim/cams_2025-01" as a date
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    path = tmp_path / "tmp" / "cams_2025-01.npz"
+    bio.save_day(path, {"gpp": np.zeros((360, 720))})
+    store.put("state/bio/clim/cams_2025-01.npz", path)
+    store.put("state/bio/clim/pending.json", path)
+    result, _, _ = run(store, tmp_path)
+    assert result.patched == ["2026-11-01"]
+    keys = store.list("state/bio/clim/")
+    assert "state/bio/clim/cams_2025-01.npz" in keys and "state/bio/clim/pending.json" in keys
+
+
+def test_a_date_built_under_the_old_definition_is_patched_again_once_and_then_marked(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path, tag="first")
+    marker = json.loads((tmp_path / "bucket" / "state" / "bio" / "patched.json").read_text())
+    assert marker == {"version": bio.PATCH_VERSION, "dates": ["2026-11-01"]}
+    again, _, _ = run(store, tmp_path, tag="second")
+    assert again.patched == []  # marked: not patched a second time
+    # the state of 2026-12-01: the layers are published but nothing marks them as built with nee
+    (tmp_path / "bucket" / "state" / "bio" / "patched.json").unlink()
+    redo, _, _ = run(store, tmp_path, tag="third")
+    assert redo.patched == ["2026-11-01"]
+    # a marker written for another definition is not believed
+    (tmp_path / "bucket" / "state" / "bio" / "patched.json").write_text(
+        json.dumps({"version": 1, "dates": ["2026-11-01"]})
+    )
+    assert run(store, tmp_path, tag="fourth")[0].patched == ["2026-11-01"]
+
+
+def test_a_corrupt_marker_is_ignored(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    (tmp_path / "bucket" / "state" / "bio").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "bucket" / "state" / "bio" / "patched.json").write_text("{not json")
+    assert run(store, tmp_path)[0].patched == ["2026-11-01"]
+
+
+def test_the_log_line_names_the_net_the_difference_and_the_cells_below_zero(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    logged: list[str] = []
+    run(store, tmp_path, log=logged.append)
+    (line,) = [m for m in logged if m.startswith("bio 2026-11-01:")]
+    assert "net (CAMS aco2nee)" in line and "GPP - respiration" in line
+    assert "lowest and highest" in line and "below zero" in line and "clipped" in line

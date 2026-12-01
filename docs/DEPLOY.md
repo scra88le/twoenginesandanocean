@@ -154,10 +154,14 @@ or run **Actions → Daily build** with `ocean_days` set to 60 twice.
   are a third job, after the ocean job and never alongside it. The ADS takes **one queued request at a
   time** (two together were both rejected: "Maximum number queued requests for this dataset has
   been reached", read with the Check sources workflow's `inspect_cams` input, 2026-12-01), and a
-  request runs for about half a minute, so the job submits one (10 days, newest first), waits for
-  it, and goes on to the next, for at most 25 minutes (`--wait-minutes`); one still queued then is
-  kept in `state/bio/pending.json` for the next run. Each day's 0.5° fluxes are saved in
-  `state/bio/{date}.npz`. Then it patches up to `bio_days` (15) published dates that lack a layer
+  10-day request took 6 minutes and the next was still queued after 19 (the first real run,
+  2026-12-01), so the job submits one (10 days, newest first), waits for it, and goes on to the
+  next, for at most 25 minutes on the schedule (`--wait-minutes`); one still queued then is kept in
+  `state/bio/pending.json` for the next run. **For the backfill, run the Daily build by hand with
+  `bio_wait` 90** (at most 120; the job's limit is 180 minutes), and again until no request is
+  waiting. Each day's 0.5° fluxes (production, respiration and the net exchange `bio_nee` is) are
+  saved in `state/bio/v2/{date}.npz`; `state/bio/patched.json` marks the dates built with the
+  current definition of the layers. Then it patches up to `bio_days` (15) published dates that lack a layer
   they could have, newest first, from the saved day and the date's own published `asr_sfc` and
   `lh` (for the two ratios). A backfill of the window is about a dozen requests, so one run can
   collect it and the rest is patching, 15 dates a run (or run the workflow by hand). A request the

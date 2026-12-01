@@ -56,13 +56,12 @@ def test_the_request_is_the_00_utc_run_at_steps_0_and_24():
 
 
 def test_the_accumulated_variables_are_the_catalogues_long_names():
-    assert set(bio.ACCUMULATED) == {"gpp", "reco"}
+    assert set(bio.ACCUMULATED) == {"gpp", "reco", "nee"}
     assert bio.ACCUMULATED["gpp"] == "accumulated_carbon_dioxide_gross_primary_production"
     assert bio.ACCUMULATED["reco"] == "accumulated_carbon_dioxide_ecosystem_respiration"
-    assert bio.PROBE_EXTRA == (
-        "accumulated_carbon_dioxide_net_ecosystem_exchange",
-        "gpp_coefficient_from_biogenic_flux_adjustment_system",
-    )
+    assert bio.ACCUMULATED["nee"] == "accumulated_carbon_dioxide_net_ecosystem_exchange"
+    # asked for by the probe only; the net exchange is now one of the three real variables
+    assert bio.PROBE_EXTRA == ("gpp_coefficient_from_biogenic_flux_adjustment_system",)
 
 
 # ---- the probe --------------------------------------------------------------------------

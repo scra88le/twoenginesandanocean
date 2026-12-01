@@ -551,12 +551,13 @@ _TEXT: dict[str, dict[str, str | None]] = {
         ),
     ),
     "bio_nee": dict(
-        summary="Charging the chemical battery: production minus respiration on land.",
-        source=_BIO_SOURCE + " Variables: aco2gpp and aco2rec.",
-        formula="bio_nee = bio_gpp − bio_reco, in W m⁻² (so the energy factor cancels from the sign)",
+        summary="Charging the chemical battery: the land's net exchange of free energy (CAMS).",
+        source=_BIO_SOURCE + " Variable: aco2nee, accumulated net ecosystem exchange.",
+        formula=f"NEE (g C m⁻² s⁻¹) {_BIO_ENERGY}",
         sign=(
             "Positive: the land stores more free energy than it spends (it takes carbon from "
-            "the air). Negative: it spends more than it makes (it releases carbon)."
+            "the air). Negative: it spends more than it makes (it releases carbon). The source "
+            "gives it positive downward, as it does production, so it is read as it comes."
         ),
         meaning=(
             "The land's counterpart of the ocean's net heat into the surface: the ocean is the "
@@ -564,11 +565,14 @@ _TEXT: dict[str, dict[str, str | None]] = {
             "discharges in the dormant one, and over a year the two nearly cancel."
         ),
         caveats=(
-            "This is the difference of the published production and respiration. It is not "
-            "CAMS's own net ecosystem exchange (aco2nee), which carries a bias correction: "
-            "on 2026-11-20 the two disagreed cell by cell by about 60 % of the net exchange, "
-            "though both said the land was a net source that day. A small difference of two "
-            "large numbers, so read patterns and sign rather than the last watt."
+            "This is CAMS's own net ecosystem exchange (aco2nee), not the difference of the two "
+            "layers above. The difference of the published production and respiration came to "
+            "about −40 TW over the world in November 2026 (−40 % of production), which cannot "
+            "be the land's net; on 2026-11-20 a one-day probe found CAMS's exchange about 40 % "
+            "smaller than that difference, the size of a bias-correction coefficient CAMS "
+            "lists, which is the likely reason (not read from a document). So the three layers "
+            "do not add up cell by cell. Both are small differences of large numbers: read "
+            "patterns and sign rather than the last watt."
         ),
         mask=_BIO_MASK,
     ),

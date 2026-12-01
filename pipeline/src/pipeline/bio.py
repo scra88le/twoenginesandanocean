@@ -23,21 +23,20 @@ from pathlib import Path
 import numpy as np
 
 ADS_COLLECTION = "cams-global-greenhouse-gas-forecasts"
-# The two land fluxes the layers are built from. Accumulated since the start of the forecast,
-# so a day's total is the accumulation at step 24 minus step 0.
+# The three land fluxes the layers are built from. Accumulated since the start of the forecast,
+# so a day's total is the accumulation at step 24 minus step 0. `nee` is CAMS's own net
+# ecosystem exchange: `bio_nee` is that, not GPP minus respiration, because the first real runs
+# (2026-12-01) gave a net of about -40 TW (-40 % of GPP) from the difference of the published
+# production and respiration, which cannot be the land's net (docs/DECISIONS.md).
 ACCUMULATED = {
     "gpp": "accumulated_carbon_dioxide_gross_primary_production",
     "reco": "accumulated_carbon_dioxide_ecosystem_respiration",
+    "nee": "accumulated_carbon_dioxide_net_ecosystem_exchange",
 }
-# Asked for by the probe only: ECMWF documents NEE as GPP + Reco in the source's own signs, so
-# its sign and size show which way the other two are signed, and whether it is really their sum.
-PROBE_EXTRA = (
-    "accumulated_carbon_dioxide_net_ecosystem_exchange",
-    # CAMS adjusts its land fluxes against atmospheric CO2 (the biogenic flux adjustment
-    # system); this is the coefficient, asked for to test whether it explains why NEE is not
-    # GPP + Reco (docs/DECISIONS.md, 2026-11-30)
-    "gpp_coefficient_from_biogenic_flux_adjustment_system",
-)
+# Asked for by the probe only. CAMS adjusts its land fluxes against atmospheric CO2 (the
+# biogenic flux adjustment system); this is the coefficient, asked for to test whether it
+# explains why NEE is not GPP + Reco (docs/DECISIONS.md, 2026-11-30)
+PROBE_EXTRA = ("gpp_coefficient_from_biogenic_flux_adjustment_system",)
 STEPS_H = ("0", "24")
 
 
@@ -81,9 +80,17 @@ def build_request(days: list[date], variables: list[str] | None = None) -> dict:
 # The ADS gives its fluxes positive downward (into the surface): production positive,
 # respiration negative (docs/DECISIONS.md, 2026-11-30). Multiplying by this, once, here, makes
 # every biosphere flux positive in the direction its title names; nothing downstream negates.
-SOURCE_SIGN = {"gpp": +1.0, "reco": -1.0}
-NETCDF_NAMES = {"gpp": "aco2gpp", "reco": "aco2rec"}  # GRIB short names as the ADS wrote them
-_LONG_NAME_NEEDLES = {"gpp": "gross primary production", "reco": "ecosystem respiration"}
+# `nee` is positive downward like `gpp`: positive where the land takes up more than it gives
+# off, which is what `bio_nee` ("charging the chemical battery") means. The probe of
+# 2026-11-20 had it negative on a day the land was a net source, as it should be.
+SOURCE_SIGN = {"gpp": +1.0, "reco": -1.0, "nee": +1.0}
+# GRIB short names as the ADS wrote them
+NETCDF_NAMES = {"gpp": "aco2gpp", "reco": "aco2rec", "nee": "aco2nee"}
+_LONG_NAME_NEEDLES = {
+    "gpp": "gross primary production",
+    "reco": "ecosystem respiration",
+    "nee": "net ecosystem exchange",
+}
 _STEP_DIMS = ("forecast_period", "step", "leadtime")
 _REF_DIMS = ("forecast_reference_time", "time")
 SECONDS_PER_DAY = 86_400.0
@@ -97,7 +104,7 @@ def _step_dim(da) -> str:
 
 
 def _find_variable(datasets, key: str):
-    """The DataArray for 'gpp' or 'reco': by its GRIB short name, else by its long name."""
+    """The DataArray for 'gpp', 'reco' or 'nee': by its GRIB short name, else by its long name."""
     wanted = NETCDF_NAMES[key]
     seen = []
     for ds in datasets:
@@ -125,11 +132,12 @@ def _check_accumulation(da, key: str) -> None:
 
 
 def read_chunk(path: Path) -> Iterator[tuple[date, dict[str, np.ndarray]]]:
-    """The days in a CAMS download, as (date, {"gpp": ..., "reco": ...}): each flux as the
-    day's mean rate in kg m-2 s-1 on the source grid, the accumulation at step 24 minus step 0
-    divided by 86 400 s, with `SOURCE_SIGN` applied (so both are positive). The mass is CO2 or
-    carbon as the source has it: the basis is applied when the layers are built. The file is a
-    NetCDF or a zip of them; the days are the forecasts' reference times (the UTC day)."""
+    """The days in a CAMS download, as (date, {"gpp": ..., "reco": ..., "nee": ...}): each
+    flux as the day's mean rate in kg m-2 s-1 on the source grid, the accumulation at step 24
+    minus step 0 divided by 86 400 s, with `SOURCE_SIGN` applied (so each is positive in the
+    direction its layer's title names). The mass is CO2 or carbon as the source has it: the
+    basis is applied when the layers are built. The file is a NetCDF or a zip of them; the days
+    are the forecasts' reference times (the UTC day)."""
     import xarray as xr
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -286,14 +294,18 @@ def day_layers(
     le: np.ndarray | None = None,
 ) -> BioDay:
     """A day's `bio_gpp`, `bio_reco` and `bio_nee` codes from its saved fluxes (kg m-2 s-1,
-    positive, on the 0.5 degree grid), the ocean mask (True = ocean) and the mass basis.
+    positive in the direction each title names, on the 0.5 degree grid), the ocean mask (True =
+    ocean) and the mass basis. `bio_nee` is CAMS's own net ecosystem exchange, not GPP minus
+    respiration (stats keep that difference as `world_balance_tw`, for the log).
 
     With the day's absorbed sunlight `asr_sfc` and latent heat flux `le` (W m-2, NaN where the
     published map has no value) it also builds `bio_eff` and `bio_wue`: the same GPP over each.
 
     World GPP must be within `derived.BIO_RANGE_TW`, else `BioValidationError` says why: a
     non-positive total points at `SOURCE_SIGN`, and a total that would be in range under the
-    other mass basis points at that. `check=False` still builds the layers and the stats."""
+    other mass basis points at that; and the net exchange must agree in pattern with production
+    minus respiration (a positive correlation over land), else its sign is wrong.
+    `check=False` still builds the layers and the stats."""
     from . import derived
     from .encode import quantise
     from .layers import LAYERS
@@ -305,7 +317,8 @@ def day_layers(
     basis = basis or mass_basis()
     gpp = derived.carbon_power_from_mass_flux(fields["gpp"], basis)
     reco = derived.carbon_power_from_mass_flux(fields["reco"], basis)
-    nee = derived.net_ecosystem_exchange(gpp, reco)
+    nee = derived.carbon_power_from_mass_flux(fields["nee"], basis)
+    balance = derived.net_ecosystem_exchange(gpp, reco)  # not a layer: a check and a log line
     ocean = np.asarray(ocean, dtype=bool)
 
     def tw(x: np.ndarray) -> float:
@@ -313,6 +326,13 @@ def day_layers(
 
     stats: dict = {"basis": basis, "world_gpp_tw": tw(gpp), "world_reco_tw": tw(reco)}
     stats["world_nee_tw"] = tw(nee)
+    stats["world_balance_tw"] = tw(balance)  # GPP - Reco: compare with the net above
+    land_ok = ~ocean & np.isfinite(nee) & np.isfinite(balance)
+    stats["nee_balance_correlation"] = (
+        float(np.corrcoef(nee[land_ok], balance[land_ok])[0, 1])
+        if land_ok.sum() > 2 and nee[land_ok].std() > 0 and balance[land_ok].std() > 0
+        else None
+    )
     if check:
         lo, hi = derived.BIO_RANGE_TW
         total = stats["world_gpp_tw"]
@@ -320,6 +340,12 @@ def day_layers(
             raise BioValidationError(
                 f"world GPP {total:.1f} TW and respiration {stats['world_reco_tw']:.1f} TW: "
                 "not both positive; check SOURCE_SIGN (the source's flux signs)"
+            )
+        corr = stats["nee_balance_correlation"]
+        if corr is not None and corr <= 0:
+            raise BioValidationError(
+                f"net ecosystem exchange and GPP minus respiration are anti-correlated over "
+                f"land (r = {corr:.2f}): check the sign of nee in SOURCE_SIGN"
             )
         if not lo <= total <= hi:
             scale = derived.CO2_TO_CARBON
@@ -356,6 +382,10 @@ def day_layers(
             "max": float(land.max()) if land.size else None,
             "p99": float(np.percentile(land, 99)) if land.size else None,
             "clipped": clipped,
+            # land cells below zero: for the layers that cannot be negative these are clipped to
+            # the floor of the range, and the alternating clip counts of the first real run
+            # (2026-12-01) need telling apart from real extremes
+            "negative_share": float((land < 0).mean()) if land.size else None,
         }
     land_nee = nee[~ocean & np.isfinite(nee)]
     stats["negative_nee_share"] = float((land_nee < 0).mean()) if land_nee.size else None
@@ -366,9 +396,11 @@ def day_layers(
 
 CAMS_START = date(2024, 3, 1)  # the forecast archive's first day (docs/DECISIONS.md, 2026-11-30)
 CHUNK_DAYS = 10  # days per request: about 60 MB; cost is counted in fields (limit 10 000)
-# A request takes about half a minute to run (a one-day request: 30 s, 2026-11-30). The ADS
-# allows one queued request at a time, so a backfill of 100 days is ten requests in a row:
-# the job waits for each, up to `wait_s` in all, instead of taking ten daily runs.
+# A one-day request ran for 30 s on an idle ADS (2026-11-30), but a 10-day one took 6 minutes
+# and the next was still queued after 19 (2026-12-01). The ADS allows one queued request at a
+# time, so a backfill of 100 days is ten requests in a row: the job waits for each, up to
+# `wait_s` in all (25 minutes on the schedule, `bio_wait` by hand), and keeps what is still
+# queued for the next run.
 POLL_S = 30.0
 # Requests waiting at the ADS at once. ONE: with two submitted together, both were rejected with
 # "Maximum number queued requests for this dataset has been reached. Please configure your
@@ -583,7 +615,17 @@ def advance(
 
 # ---- adding the layers to published dates ------------------------------------------------
 
-STATE_PREFIX = "state/bio/"  # saved 0.5 degree days and pending.json (pipeline-only)
+STATE_PREFIX = "state/bio/"  # pending.json, history.json, patched.json (pipeline-only)
+# The saved 0.5 degree days, in a folder of their own since milestone 29 (2026-12-02): the old
+# ones, `state/bio/{date}.npz`, have only `gpp` and `reco`, and `bio_nee` now needs `nee`, so they
+# are not read (they are deleted) and the days are asked for again. A folder of its own also
+# keeps `run_bio_daily` from listing `state/bio/clim/`, where `bioclim` keeps its month sums.
+DAYS_PREFIX = STATE_PREFIX + "v2/"
+_LEGACY_DAY = re.compile(re.escape(STATE_PREFIX) + r"\d{4}-\d{2}-\d{2}\.npz")
+PATCHED_KEY = STATE_PREFIX + "patched.json"
+# Which definition of the layers the dates in `patched.json` were built with: 2 = `bio_nee` is
+# CAMS's aco2nee. A date patched under an older one is patched again once its day is saved.
+PATCH_VERSION = 2
 MAX_DATES = 15  # dates patched per run: each rewrites its 648 point chunks
 
 
@@ -681,6 +723,33 @@ def _prepare(
     )  # fmt: skip
 
 
+def _fmt(x, spec: str) -> str:
+    return "n/a" if x is None else format(x, spec)
+
+
+def _clips(s: dict, layers) -> str:
+    """Clipped values per layer, only where there are any: which layer a clip count is from."""
+    parts = [f"{lid} {s[lid]['clipped']}" for lid in layers if s[lid]["clipped"]]
+    return ", ".join(parts) or "none"
+
+
+def _extremes(s: dict, layers) -> str:
+    return "; ".join(
+        f"{lid.removeprefix('bio_')} {_fmt(s[lid]['min'], '.3g')} to {_fmt(s[lid]['max'], '.3g')}"
+        for lid in layers
+    )
+
+
+def _negatives(s: dict, layers) -> str:
+    """The share of land cells below zero, per layer that has any."""
+    parts = [
+        f"{lid.removeprefix('bio_')} {100 * s[lid]['negative_share']:.1f} %"
+        for lid in layers
+        if s[lid]["negative_share"]
+    ]
+    return ", ".join(parts) or "none"
+
+
 def apply_to_out(
     out: Path,
     work: Path,
@@ -733,11 +802,13 @@ def apply_to_out(
         )
         log(
             f"bio {day}: world GPP {s['world_gpp_tw']:.1f} TW, respiration "
-            f"{s['world_reco_tw']:.1f} TW, net {s['world_nee_tw']:+.1f} TW; "
+            f"{s['world_reco_tw']:.1f} TW, net (CAMS aco2nee) {s['world_nee_tw']:+.1f} TW "
+            f"against GPP - respiration {s['world_balance_tw']:+.1f} TW (pattern correlation "
+            f"{_fmt(s['nee_balance_correlation'], '.2f')}); "
             f"{100 * (s['negative_nee_share'] or 0):.0f} % of land cells release more than they "
-            f"store; clipped {sum(s[lid]['clipped'] for lid in built.codes)} values; "
-            f"largest values gpp {s['bio_gpp']['max']:.1f}, reco {s['bio_reco']['max']:.1f}, "
-            f"nee {s['bio_nee']['min']:.1f} to {s['bio_nee']['max']:.1f} W m-2{ratios}"
+            f"store; clipped {sum(s[lid]['clipped'] for lid in built.codes)} values "
+            f"({_clips(s, built.codes)}); lowest and highest "
+            f"{_extremes(s, built.codes)}; below zero {_negatives(s, built.codes)}{ratios}"
         )
     if patched:
         have = [
@@ -771,6 +842,23 @@ def _measure(out: Path, patched: list[str]) -> dict:
         "series_bytes": sum(p.stat().st_size for p in series),
         "points_patched": len(patched) * 648,
     }
+
+
+def _load_patched(store, state: Path) -> set[str]:
+    """The dates already built with this definition of the layers (`PATCH_VERSION`)."""
+    path = state / "patched.json"
+    store.get(PATCHED_KEY, path)
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except ValueError:
+        data = {}
+    return set(data.get("dates", [])) if data.get("version") == PATCH_VERSION else set()
+
+
+def _save_patched(store, state: Path, dates: set[str]) -> None:
+    path = state / "patched.json"
+    _put(path, json.dumps({"version": PATCH_VERSION, "dates": sorted(dates)}).encode())
+    store.put(PATCHED_KEY, path)
 
 
 def run_bio_daily(
@@ -821,10 +909,11 @@ def run_bio_daily(
     store.get(STATE_PREFIX + "pending.json", state / "pending.json")
     store.get(STATE_PREFIX + "history.json", state / "history.json")
     stored = {
-        k.removeprefix(STATE_PREFIX): v for k, v in store.list(STATE_PREFIX).items()
+        k.removeprefix(DAYS_PREFIX): v for k, v in store.list(DAYS_PREFIX).items()
         if k.endswith(".npz")
     }  # fmt: skip
     have = {date.fromisoformat(n.removesuffix(".npz")) for n in stored}
+    patched_before = _load_patched(store, state)
 
     if client is not None:
         wanted = [date.fromisoformat(d) for d in dates]
@@ -837,7 +926,7 @@ def run_bio_daily(
             run.fetch.failed.update(step.failed)
             run.fetch.pending = step.pending
             for day in step.saved:  # the days first, then the requests that produced them
-                store.put(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
+                store.put(f"{DAYS_PREFIX}{day}.npz", state / f"{day}.npz")
             for name in ("history.json", "pending.json"):  # what was learned, then what is queued
                 if (state / name).is_file():
                     store.put(STATE_PREFIX + name, state / name)
@@ -860,14 +949,18 @@ def run_bio_daily(
     candidates = [
         d for d in sorted(dates, reverse=True)
         if date.fromisoformat(d) in have
-        and (force or not all(f"fields/{d}/{lid}.png" in published for lid in layers_wanted(d)))
+        and (
+            force
+            or d not in patched_before  # not yet built with this definition of the layers
+            or not all(f"fields/{d}/{lid}.png" in published for lid in layers_wanted(d))
+        )
     ]  # fmt: skip
     todo: list[str] = []
     for day in candidates:
         if len(todo) >= max_dates:
             break
         if not (state / f"{day}.npz").is_file():
-            store.get(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
+            store.get(f"{DAYS_PREFIX}{day}.npz", state / f"{day}.npz")
         mask_key = f"fields/{day}/g_max.png"
         if mask_key not in published:
             run.skipped[day] = "no g_max.png (the land-sea mask) for the date"
@@ -903,14 +996,19 @@ def run_bio_daily(
         run.measured = _measure(out, patched)
         if patched:
             run.uploaded = upload(store, out, log)
+            _save_patched(store, state, patched_before | set(patched))
             log(f"bio: wrote {run.measured}; {run.uploaded}")
 
     oldest = date.fromisoformat(min(dates))
     expired = [
-        STATE_PREFIX + name for name in stored
+        DAYS_PREFIX + name for name in stored
         if date.fromisoformat(name.removesuffix(".npz")) < oldest
     ]  # fmt: skip
+    legacy = [k for k in store.list(STATE_PREFIX) if _LEGACY_DAY.fullmatch(k)]
+    if expired or legacy:
+        store.delete(expired + legacy)
     if expired:
-        store.delete(expired)
         log(f"bio: {len(expired)} saved days older than the window deleted")
+    if legacy:  # they have no `nee`: the days they stood for are asked for again
+        log(f"bio: {len(legacy)} saved days of the old layout (no nee) deleted")
     return run

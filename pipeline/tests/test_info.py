@@ -86,8 +86,12 @@ def test_the_energy_per_carbon_is_quoted_from_derived():
     assert "12.011 / 44.009" in INFO["bio_gpp"].formula
 
 
-def test_the_net_exchange_says_it_is_not_cams_own_nee():
-    assert "aco2nee" in INFO["bio_nee"].caveats and "bias correction" in INFO["bio_nee"].caveats
+def test_the_net_exchange_says_it_is_cams_own_nee_and_not_the_difference():
+    nee = INFO["bio_nee"]
+    assert "aco2nee" in nee.source and "aco2nee" in nee.caveats
+    assert "not the difference" in nee.caveats and "−40 TW" in nee.caveats
+    assert "bio_gpp − bio_reco" not in nee.formula  # no longer the formula
+    assert "not read from a document" in nee.caveats  # the cause is a hypothesis, said so
 
 
 def test_a_mask_text_starts_with_the_reason_because_the_legend_says_grey_before_it():

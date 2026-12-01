@@ -71,7 +71,7 @@ Adding these makes the title literally true: three engines and an ocean. It also
 |---|---|---|---|---|---|---|
 | `bio_gpp` | Biosphere power, GPP | GPP (g C m⁻² s⁻¹) × E_C | W m⁻² | viridis | 0–8 | ocean = masked |
 | `bio_reco` | Free energy used up by respiration | Reco × E_C | W m⁻² | magma | 0–8 | ocean = masked |
-| `bio_nee` | Charging the chemical battery | `bio_gpp` − `bio_reco` | W m⁻² | balance, centred on 0 | −3 to 3 | ocean = masked |
+| `bio_nee` | Charging the chemical battery | CAMS `aco2nee` (decided 2026-12-02; first written as `bio_gpp` − `bio_reco`, which gave −40 TW in November) | W m⁻² | balance, centred on 0 | −3 to 3 | ocean = masked |
 | `bio_eff` | Photosynthetic efficiency | `bio_gpp` / `asr_sfc` × 100 | % | viridis | 0–3 | masked where `asr_sfc` < 10 |
 | `bio_wue` | Free energy per unit of evaporation | `bio_gpp` / `le` | ratio | viridis | 0–0.1 | masked where `le` < 10 |
 

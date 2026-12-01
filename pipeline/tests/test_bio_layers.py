@@ -23,10 +23,14 @@ def co2_flux_for_world_gpp(tw: float, basis: str = "co2") -> float:
     return tw / per_unit
 
 
-def fields(gpp_tw=100.0, reco_tw=110.0, basis="co2"):
+def fields(gpp_tw=100.0, reco_tw=110.0, basis="co2", nee_tw=None):
+    """Uniform land fluxes. The net exchange is CAMS's own, not their difference: by default
+    -3 TW where gpp - reco is -10 TW, so a layer built from the wrong one shows."""
+    nee_tw = -3.0 if nee_tw is None else nee_tw
     g = np.where(LAND, co2_flux_for_world_gpp(gpp_tw, basis), 0.0)
     r = np.where(LAND, co2_flux_for_world_gpp(reco_tw, basis), 0.0)
-    return {"gpp": g, "reco": r}
+    n = np.where(LAND, co2_flux_for_world_gpp(nee_tw, basis), 0.0)
+    return {"gpp": g, "reco": r, "nee": n}
 
 
 def test_the_fixture_gives_the_world_power_it_was_built_for():
@@ -51,12 +55,15 @@ def test_the_three_layers_are_free_energy_with_the_ocean_masked():
     f = fields(100.0, 110.0)
     gpp_w = derived.carbon_power_from_mass_flux(f["gpp"], "co2")
     reco_w = derived.carbon_power_from_mass_flux(f["reco"], "co2")
+    nee_w = derived.carbon_power_from_mass_flux(f["nee"], "co2")
     step = 0.005
     np.testing.assert_allclose(values("bio_gpp")[LAND], gpp_w[LAND], atol=step)
     np.testing.assert_allclose(values("bio_reco")[LAND], reco_w[LAND], atol=step)
-    # net exchange is production minus respiration (nothing negated downstream)
-    np.testing.assert_allclose(values("bio_nee")[LAND], (gpp_w - reco_w)[LAND], atol=2 * step)
-    assert (values("bio_nee")[LAND] < 0).all()  # respiration beat production in this fixture
+    # the net exchange is CAMS's own (nothing negated downstream), NOT production minus
+    # respiration: the first real runs gave -40 TW that way, which cannot be the land's net
+    np.testing.assert_allclose(values("bio_nee")[LAND], nee_w[LAND], atol=step)
+    assert not np.allclose(values("bio_nee")[LAND], (gpp_w - reco_w)[LAND], atol=0.01)
+    assert (values("bio_nee")[LAND] < 0).all()  # a net source in this fixture
 
 
 def test_the_mass_basis_scales_the_power_by_the_ratio_of_molar_masses():
@@ -73,7 +80,8 @@ def test_stats_report_the_world_totals_in_terawatts():
     s = day.stats
     assert s["world_gpp_tw"] == pytest.approx(100.0, rel=1e-6)
     assert s["world_reco_tw"] == pytest.approx(110.0, rel=1e-6)
-    assert s["world_nee_tw"] == pytest.approx(-10.0, rel=1e-4)
+    assert s["world_nee_tw"] == pytest.approx(-3.0, rel=1e-4)  # CAMS's own net exchange
+    assert s["world_balance_tw"] == pytest.approx(-10.0, rel=1e-4)  # production minus respiration
     for lid in day.codes:
         assert s[lid]["clipped"] == 0 and s[lid]["max"] >= s[lid]["min"]
     assert 0 < s["negative_nee_share"] < 1.01  # the share of land cells with net release
@@ -81,7 +89,8 @@ def test_stats_report_the_world_totals_in_terawatts():
 
 def test_the_share_of_negative_cells_is_reported():
     f = fields(100.0, 100.0)
-    f["reco"] = np.where(np.arange(720)[None, :] < 360, f["reco"] * 2, f["reco"] * 0.1)
+    # the net exchange is negative in the western half only
+    f["nee"] = np.where(np.arange(720)[None, :] < 360, -np.abs(f["nee"]), np.abs(f["nee"]))
     s = bio.day_layers(f, OCEAN, check=False).stats
     assert 0.2 < s["negative_nee_share"] < 0.8
 
@@ -123,8 +132,11 @@ def test_nan_land_cells_are_no_data_not_zero():
     j, i = np.argwhere(LAND)[0]
     f["gpp"][j, i] = np.nan
     day = bio.day_layers(f, OCEAN, check=False)
-    assert day.codes["bio_gpp"][j, i] == 0 and day.codes["bio_nee"][j, i] == 0
+    assert day.codes["bio_gpp"][j, i] == 0
     assert day.codes["bio_reco"][j, i] >= FIRST_VALID  # only the layers that need it are empty
+    assert day.codes["bio_nee"][j, i] >= FIRST_VALID  # the net exchange is its own field now
+    f["nee"][j, i] = np.nan
+    assert bio.day_layers(f, OCEAN, check=False).codes["bio_nee"][j, i] == 0
 
 
 def test_the_basis_comes_from_the_environment_or_the_default():
@@ -215,3 +227,40 @@ def test_a_day_that_fails_its_check_builds_no_ratios_either():
     asr, le = ratios_inputs()
     with pytest.raises(bio.BioValidationError):
         bio.day_layers(fields(20.0, 20.0), OCEAN, asr_sfc=asr, le=le)
+
+
+# ---- the net exchange is CAMS's own, and a wrong sign shows (2026-12-02) ----------------------
+
+
+def patterned(nee_sign=+1.0):
+    """Fluxes whose production minus respiration varies over the land, and a net exchange that
+    follows that pattern with its own size and the given sign."""
+    shape = 1.0 + 0.5 * np.sin(np.deg2rad(LAT2) * 3)
+    unit = co2_flux_for_world_gpp(100.0)
+    g = np.where(LAND, unit * shape, 0.0)
+    r = np.where(LAND, unit * 0.9, 0.0)
+    n = np.where(LAND, nee_sign * 0.3 * (g - r), 0.0)
+    return {"gpp": g, "reco": r, "nee": n}
+
+
+def test_a_net_exchange_that_follows_production_minus_respiration_is_accepted():
+    day = bio.day_layers(patterned(+1.0), OCEAN)
+    assert 0.99 < day.stats["nee_balance_correlation"] <= 1.0
+    # 0.3 of the difference: CAMS's own, not the difference itself
+    assert day.stats["world_nee_tw"] == pytest.approx(0.3 * day.stats["world_balance_tw"], rel=1e-3)
+
+
+def test_a_net_exchange_with_the_wrong_sign_is_refused_and_points_at_the_sign():
+    with pytest.raises(bio.BioValidationError, match="sign of nee") as e:
+        bio.day_layers(patterned(-1.0), OCEAN)
+    assert "SOURCE_SIGN" in str(e.value)
+    bio.day_layers(patterned(-1.0), OCEAN, check=False)  # the layers can still be built
+
+
+def test_stats_say_how_many_land_cells_are_below_zero_per_layer():
+    f = patterned(+1.0)
+    f["gpp"][np.argwhere(LAND)[:50, 0], np.argwhere(LAND)[:50, 1]] = -1e-12  # float noise
+    s = bio.day_layers(f, OCEAN, check=False).stats
+    assert s["bio_gpp"]["negative_share"] > 0 and s["bio_gpp"]["min"] < 0
+    assert s["bio_reco"]["negative_share"] == 0.0
+    assert s["bio_gpp"]["clipped"] >= 50  # below the floor of the range: counted as clipped
