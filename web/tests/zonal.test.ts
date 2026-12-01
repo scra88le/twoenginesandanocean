@@ -103,7 +103,7 @@ test('the two-box line is for the Year frame only', () => {
 
 test('the strip words each global mean, adds the two-box item in Year only, and dashes a missing file', () => {
   const year = stripItems(make(true), 'year');
-  expect(year.map((i) => i.id)).toEqual(['asr', 'olr', 'imb', 'conv', 'carnot', 'twobox', 'diss']);
+  expect(year.map((i) => i.id)).toEqual(['asr', 'olr', 'imb', 'conv', 'carnot', 'twobox', 'bio', 'diss']);
   const v = (id: string) => year.find((i) => i.id === id);
   expect(v('asr')).toMatchObject({ label: 'Sunlight absorbed', value: '242.7 W m⁻²', layer: 'asr_toa' });
   expect(v('conv')?.value).toBe('101 W m⁻²');
@@ -115,6 +115,22 @@ test('the strip words each global mean, adds the two-box item in Year only, and 
   expect(stripItems(null, 'year').every((i) => i.value === '—')).toBe(true);
   expect(stripItems(make(true), null).some((i) => i.id === 'twobox')).toBe(false); // a daily date
   expect(stripItems(null, 'year').every((i) => i.formula && i.symbol && i.label)).toBe(true);
+});
+
+test('the strip shows biosphere power with human power as a share of it, as the pipeline wrote them', () => {
+  const z = make(false);
+  z.global = { ...z.global, bio_gpp: 0.3092, bio_gpp_tw: 157.7, human_tw: 18.7, human_share_pct: 11.86 };
+  const bio = stripItems(z, '07').find((i) => i.id === 'bio')!;
+  expect(bio).toMatchObject({ label: 'Biosphere power', symbol: '⟨GPP⟩', layer: 'bio_gpp' });
+  expect(bio.value).toBe('0.31 W m⁻² (158 TW) · humans ≈ 12 % of it');
+  expect(bio.formula).toMatch(/gross primary production/i);
+  // no human layers for the date: the power is shown, the share is not made up
+  delete z.global.human_share_pct;
+  delete z.global.human_tw;
+  expect(stripItems(z, '07').find((i) => i.id === 'bio')!.value).toBe('0.31 W m⁻² (158 TW)');
+  // a frame or date without the biosphere layers: a dash, never a computed value
+  expect(stripItems(make(false), '07').find((i) => i.id === 'bio')!.value).toBe('—');
+  expect(stripItems(null, null).find((i) => i.id === 'bio')!.value).toBe('—');
 });
 
 test('panel data runs south to north, including the north-first transport, and the text names the peaks', () => {

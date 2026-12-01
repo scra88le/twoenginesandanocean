@@ -18,6 +18,14 @@ export const READOUT_ROWS: { label: string; items: [string, string][] }[] = [
   { label: 'Split', items: [['lh', 'Latent heat, LE'], ['sh', 'Sensible heat, H'], ['evap_frac', 'Evaporative fraction, EF']] },
   { label: 'Output', items: [['diss_bl', 'Friction near the ground, BL dissipation'], ['wind100', 'Wind at 100 m']] },
   { label: 'Water', items: [['precip', 'Precipitation'], ['p_lift', 'Power lifting water, P_lift']] },
+  {
+    label: 'Engine three',
+    items: [
+      ['bio_gpp', 'Biosphere power, GPP'],
+      ['bio_reco', 'Free energy used up by respiration'],
+      ['bio_nee', 'Charging the chemical battery, GPP − respiration'],
+    ],
+  },
   { label: 'Humans', items: [['human_q', 'Human energy use, q_human'], ['human_ratio', 'Human ÷ natural, r_H']] },
 ];
 

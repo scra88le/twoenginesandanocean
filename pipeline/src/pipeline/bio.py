@@ -612,6 +612,51 @@ def ratio_inputs(out: Path, day: str) -> tuple[np.ndarray, np.ndarray] | None:
     return arrays[0], arrays[1]
 
 
+def human_world_tw(png: Path) -> float | None:
+    """World human primary power in TW from a published `human_q` map (a log-packed layer: a
+    cell at the floor, which is how "below 0.001 W m-2, including none" is stored, counts as
+    none), or None if the map is not there."""
+    from .encode import FIRST_VALID, decode, png_to_ints
+    from .layers import LAYERS
+
+    if not png.is_file():
+        return None
+    spec = LAYERS["human_q"]
+    codes = png_to_ints(png.read_bytes())
+    watts = decode(codes, *spec.encode, spec.log, spec.resolution)
+    return float(_derived().world_power_tw(np.where(codes == FIRST_VALID, 0.0, watts)))
+
+
+def _derived():
+    from . import derived
+
+    return derived
+
+
+def patch_zonal(path: Path, gpp_tw: float, human_tw: float | None) -> bool:
+    """Add the biosphere's numbers to a frame's or date's zonal JSON (`zonal/{date}.json`,
+    `clim/zonal/{frame}.json`), under `global`: `bio_gpp_tw` (world GPP, TW), `bio_gpp` (the
+    same as a mean over the whole Earth, W m-2) and, if human power is known, `human_tw` and
+    `human_share_pct` (human primary power as a per cent of GPP). The strip only displays them.
+    False if the file is not there; the rest of the file is kept as it is."""
+    from . import derived
+
+    if not path.is_file():
+        return False
+    z = json.loads(path.read_text())
+    g = z.setdefault("global", {})
+    g["bio_gpp_tw"] = round(float(gpp_tw), 3)
+    g["bio_gpp"] = round(derived.earth_mean_from_tw(gpp_tw), 4)
+    for k in ("human_tw", "human_share_pct"):
+        g.pop(k, None)  # a stale share must not outlive the numbers it came from
+    share = None if human_tw is None else derived.share_pct(human_tw, gpp_tw)
+    if share is not None:
+        g["human_tw"] = round(float(human_tw), 3)
+        g["human_share_pct"] = round(share, 2)
+    _put(path, json.dumps(z, separators=(",", ":")).encode())
+    return True
+
+
 def _prepare(
     out: Path, work: Path, day: str, basis: str | None, ratios: bool = True
 ) -> BioDay:
@@ -665,6 +710,12 @@ def apply_to_out(
         for lid, codes in built.codes.items():
             _put(out / "fields" / day / f"{lid}.png", scalar_png(codes))
         patch_point_fields(points, built.codes)
+        if not patch_zonal(
+            out / "zonal" / f"{day}.json",
+            built.stats["world_gpp_tw"],
+            human_world_tw(out / "fields" / day / "human_q.png"),
+        ):
+            log(f"::warning::bio {day}: no zonal/{day}.json: the strip shows no biosphere power")
         patched.append(day)
         stats[day] = built.stats
         s = built.stats
@@ -831,6 +882,10 @@ def run_bio_daily(
         keys += [  # the ratios' inputs: the day's published sunlight and latent heat
             f"fields/{d}/{lid}.png" for d in todo for lid in RATIO_INPUTS
             if f"fields/{d}/{lid}.png" in published
+        ]
+        keys += [  # the strip's numbers: the human layers' map, and the zonal file it goes in
+            k for d in todo for k in (f"fields/{d}/human_q.png", f"zonal/{d}.json")
+            if k in published or k.startswith("zonal/")
         ]
         keys += ["clim/clim.json"]
         with ThreadPoolExecutor(16) as pool:

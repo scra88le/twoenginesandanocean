@@ -36,7 +36,7 @@ test('a point chunk gives every field at a cell, decoded to readout text', () =>
   const rows = readoutItems(manifest, codes);
   const item = (id: string) => rows.flatMap((r) => r.items).find((x) => x.id === id)!;
   expect(rows.map((r) => r.label)).toEqual([
-    'Fuel', 'Hot side', 'Cold side', 'Ceiling', 'Max power', 'Actual', 'Split', 'Output', 'Water', 'Humans',
+    'Fuel', 'Hot side', 'Cold side', 'Ceiling', 'Max power', 'Actual', 'Split', 'Output', 'Water', 'Engine three', 'Humans',
   ]);
   expect(item('t_emit').text).toBe('236.00 K (−37.1 °C)');
   expect(item('t_skin').text).toBe('300.00 K (26.9 °C)');
@@ -45,6 +45,10 @@ test('a point chunk gives every field at a cell, decoded to readout text', () =>
   expect(item('j_opt').note).toMatch(/^Ocean and sea ice/);
   expect(item('g_max').text).toBe('not available yet'); // not built in the fixtures
   expect(item('human_q').text).toBe('not available yet');
+  // Engine three: in the fixtures the biosphere layers are not built, so the row says so
+  expect(rows.find((r) => r.label === 'Engine three')!.items.map((x) => [x.id, x.text])).toEqual([
+    ['bio_gpp', 'not available yet'], ['bio_reco', 'not available yet'], ['bio_nee', 'not available yet'],
+  ]);
 });
 
 test('on land the extras have values', () => {

@@ -889,3 +889,15 @@ def carbon_per_water(ratio):
     """Grams of carbon fixed per kg of water evaporated, from `bio_wue`'s ratio: each kg takes
     L_v of latent heat, `ratio` of which is stored as free energy, E_C per gram of carbon."""
     return np.asarray(ratio, dtype="float64") * LATENT_HEAT_VAPORISATION / E_CARBON
+
+
+def earth_mean_from_tw(tw: float) -> float:
+    """A world total in TW as its mean over the whole Earth's surface, W m-2: 157.6 TW of
+    gross primary production is 0.309 W m-2."""
+    return float(tw) * 1e12 / float(_AREA_ROW.sum() * NLON)
+
+
+def share_pct(part: float, whole: float) -> float | None:
+    """`part` as a per cent of `whole` (human primary power against biosphere power); None
+    when `whole` is not positive."""
+    return 100.0 * float(part) / float(whole) if whole > 0 else None

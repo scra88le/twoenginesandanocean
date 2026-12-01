@@ -144,3 +144,16 @@ def test_carbon_per_water_turns_the_ratio_into_the_unit_ecologists_use():
     assert d.LATENT_HEAT_VAPORISATION == 2.45e6
     # ecosystem-scale water-use efficiencies are of the order 1-4 g C per kg of water
     assert 1 < d.carbon_per_water(0.02) < 4
+
+
+def test_a_world_total_in_terawatts_is_a_whole_earth_mean_in_watts_per_square_metre():
+    # 125 Pg C a year is 157.6 TW and 0.309 W m-2 over the whole Earth (the fixture above)
+    assert d.earth_mean_from_tw(157.6) == pytest.approx(0.309, abs=0.001)
+    field = np.full((360, 720), 0.309)
+    assert d.earth_mean_from_tw(d.world_power_tw(field)) == pytest.approx(0.309, rel=2e-4)
+
+
+def test_human_power_as_a_share_of_biosphere_power():
+    # 18.7 TW against 157.6 TW: 11.9 %, the strip's "humans = 12 % of it"
+    assert d.share_pct(18.7, 157.6) == pytest.approx(11.87, abs=0.01)
+    assert d.share_pct(1.0, 0.0) is None  # no biosphere power: no share

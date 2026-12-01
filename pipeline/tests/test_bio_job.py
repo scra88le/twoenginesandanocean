@@ -40,8 +40,12 @@ def scale_for(tw: float) -> float:
     return tw / derived.world_power_tw(np.where(OCEAN, np.nan, w))
 
 
+ZONAL = {"lat": [0.0], "global": {"asr_toa": 242.0, "olr": 240.0, "j_conv": 101.0}}
+
+
 def make_published(
-    root, dates=DATES, with_g_max=True, layout=1, with_inputs=True
+    root, dates=DATES, with_g_max=True, layout=1, with_inputs=True, with_zonal=True,
+    human_tw=None,
 ) -> LocalStore:
     """A bucket as the daily build leaves it: no biosphere layers, point chunks in an older
     layout (`POINT_LAYOUTS[layout]`), a manifest with clim, radiative and ocean blocks."""
@@ -55,6 +59,15 @@ def make_published(
             (out / "fields" / d / "g_max.png").write_bytes(scalar_png(codes))
         (out / "fields" / d).mkdir(parents=True, exist_ok=True)
         (out / "fields" / d / "olr.png").write_bytes(f"olr-{d}".encode())
+        if with_zonal:  # the file the ERA5 build wrote
+            (out / "zonal").mkdir(parents=True, exist_ok=True)
+            (out / "zonal" / f"{d}.json").write_text(json.dumps(ZONAL))
+        if human_tw is not None:  # the human layers' published map, uniform over the Earth
+            spec = LAYERS["human_q"]
+            watts = human_tw * 1e12 / (4 * np.pi * derived.EARTH_RADIUS**2)
+            ints, _ = quantise(np.full(OCEAN.shape, watts), OCEAN & False, *spec.encode,
+                               log=True, step=spec.resolution)  # fmt: skip
+            (out / "fields" / d / "human_q.png").write_bytes(scalar_png(ints))
         if with_inputs:  # the day's sunlight and latent heat, as the ERA5 build publishes them
             for lid, value in (("asr_sfc", 200.0), ("lh", 100.0)):
                 spec = LAYERS[lid]
@@ -128,8 +141,11 @@ def test_published_dates_with_a_saved_day_get_the_three_layers_and_the_rest_is_u
         assert f"fields/2026-11-03/{lid}.png" not in after  # no saved day yet
     for key, info in before.items():  # nothing that was published has changed or gone
         assert key in after
-        if key != "manifest.json" and not key.startswith("points/"):
+        patched_zonal = key in ("zonal/2026-11-01.json", "zonal/2026-11-02.json")
+        if key != "manifest.json" and not key.startswith("points/") and not patched_zonal:
             assert after[key].size == info.size and after[key].md5 == info.md5, key
+    for day in ("2026-11-01", "2026-11-02"):  # the strip's numbers go into the patched dates'
+        assert after[f"zonal/{day}.json"].size > before[f"zonal/{day}.json"].size
     # a runner that started empty downloaded only what it needed
     assert not (out / "fields" / "2026-11-01" / "olr.png").exists()
     assert not (out / "points" / "2026-11-03").exists()
@@ -502,3 +518,43 @@ def test_a_date_whose_inputs_are_missing_is_not_patched_again_and_again(tmp_path
     run(store, tmp_path, tag="first")
     again, _, _ = run(store, tmp_path, tag="second")
     assert again.patched == []  # the ratios cannot be built: nothing is left to do
+
+
+# ---- the global strip's numbers: the job patches the date's zonal file ---------------------
+
+
+def zonal_global(store_root, day):
+    return json.loads((store_root / "bucket" / "zonal" / f"{day}.json").read_text())["global"]
+
+
+def test_the_date_s_zonal_file_gains_biosphere_power_and_keeps_the_rest(tmp_path):
+    store = make_published(tmp_path)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    result, _, _ = run(store, tmp_path)
+    g = zonal_global(tmp_path, "2026-11-01")
+    assert g["bio_gpp_tw"] == pytest.approx(result.stats["2026-11-01"]["world_gpp_tw"], abs=1e-3)
+    assert g["bio_gpp_tw"] == pytest.approx(100.0, abs=0.01)
+    assert g["bio_gpp"] == pytest.approx(derived.earth_mean_from_tw(100.0), abs=1e-3)  # W m-2
+    assert (g["asr_toa"], g["olr"], g["j_conv"]) == (242.0, 240.0, 101.0)  # untouched
+    assert "human_share_pct" not in g  # no human layers published: no share, not a made-up one
+    assert "bio_gpp" not in zonal_global(tmp_path, "2026-11-02")  # not patched, not touched
+
+
+def test_human_power_is_given_as_a_share_when_the_date_has_the_human_layers(tmp_path):
+    store = make_published(tmp_path, human_tw=18.7)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    run(store, tmp_path)
+    g = zonal_global(tmp_path, "2026-11-01")
+    assert g["human_tw"] == pytest.approx(18.7, rel=0.02)  # read back from the log-packed map
+    assert g["human_share_pct"] == pytest.approx(18.7, rel=0.03)  # of 100 TW
+    assert g["human_share_pct"] == pytest.approx(100 * g["human_tw"] / g["bio_gpp_tw"], abs=0.02)
+
+
+def test_a_date_without_a_zonal_file_is_still_patched_and_says_so(tmp_path):
+    store = make_published(tmp_path, with_zonal=False)
+    save_state(store, tmp_path, "2026-11-01", 100.0)
+    logged = []
+    result, _, _ = run(store, tmp_path, log=logged.append)
+    assert result.patched == ["2026-11-01"]
+    assert any("zonal/2026-11-01.json" in m for m in logged)
+    assert not any(k.startswith("zonal/") for k in store.list("zonal/"))
