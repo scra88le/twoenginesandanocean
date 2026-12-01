@@ -353,3 +353,20 @@ def test_it_reports_the_sizes_the_storage_budget_needs(tmp_path):
     assert m["png_files"] == 3 and 0 < m["png_largest_bytes"] < 400_000
     assert m["series_files"] == 3 * 648 and m["points_patched"] == 648
     assert result.uploaded.uploaded > 3 * 648  # PNGs, chunks, series and the manifest
+
+
+# ---- a rejection survives the runner ------------------------------------------------------
+
+
+def test_what_a_rejection_taught_is_stored_and_used_by_the_next_run(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads1", polls_until_done=0, max_days=1)
+    run(store, tmp_path, ads, tag="r1")  # submits the three days in one request
+    first, _, _ = run(store, tmp_path, ads, tag="r2")  # sees it rejected: records, asks for less
+    assert any("request too large" in why for why in first.fetch.failed.values())
+    stored = json.loads((tmp_path / "bucket" / "state" / "bio" / "history.json").read_text())
+    assert stored["chunk_days"] == 1 and stored["rejected"]
+    # run 2 itself already asked for less: single days, after the first request of three
+    spans = [r["date"][0].split("/") for r in ads.submitted]
+    assert spans[0][0] != spans[0][1]
+    assert len(spans) > 1 and all(first == last for first, last in spans[1:])

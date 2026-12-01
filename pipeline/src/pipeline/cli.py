@@ -127,6 +127,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="also make one real CAMS request for one forecast day (needs ADSAPI_URL, ADSAPI_KEY)",
     )
     checks.add_argument(
+        "--inspect-cams",
+        nargs="?",
+        const="",
+        default=None,
+        metavar="REQUEST_IDS",
+        help="read the ADS's side of the bio job's requests: comma-separated request IDs, or "
+        "none for the account's newest jobs; their status, reason and the cost estimate of "
+        "requests of 1, 2, 5 and 10 days (needs ADSAPI_URL, ADSAPI_KEY)",
+    )
+    checks.add_argument(
         "--probe-cams-wait",
         type=float,
         default=60.0,
@@ -354,9 +364,18 @@ def _check_sources(args: argparse.Namespace) -> int:
                 ),
             ]
 
+    inspect = None
+    if args.inspect_cams is not None:
+        from . import bio
+
+        def inspect() -> list[str]:
+            ids = [x.strip() for x in args.inspect_cams.split(",") if x.strip()]
+            return sources.inspect_cams(bio.client(), ids)
+
     checks = sources.default_checks(
-        sources.marine_describe(), sources.http_probe, era5, sources.marine_search(), cams
-    )
+        sources.marine_describe(), sources.http_probe, era5, sources.marine_search(), cams,
+        inspect,
+    )  # fmt: skip
     report = sources.run_checks(sources.get_json, checks)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(report)

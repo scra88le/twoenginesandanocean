@@ -26,6 +26,12 @@ on:
       probe_cams_wait:
         description: Minutes to wait for the CAMS request before leaving it queued
         default: "60"
+      inspect_cams:
+        description: >-
+          Read the ADS's side of the bio job's requests (status, the reason a request was
+          rejected, the cost estimate of 1, 2, 5 and 10 days; nothing is submitted). Comma-separated
+          request IDs, "recent" for the account's newest jobs, or empty to skip
+        default: ""
 
 permissions:
   contents: read
@@ -42,6 +48,7 @@ jobs:
       PROBE: ${{ inputs.probe_era5 }}
       PROBE_CAMS: ${{ inputs.probe_cams }}
       PROBE_CAMS_WAIT: ${{ inputs.probe_cams_wait || '60' }}
+      INSPECT_CAMS: ${{ inputs.inspect_cams }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,6 +62,8 @@ jobs:
           args=()
           [ "$PROBE" = "true" ] && args+=(--probe-era5)
           [ "$PROBE_CAMS" = "true" ] && args+=(--probe-cams --probe-cams-wait "$PROBE_CAMS_WAIT")
+          if [ "$INSPECT_CAMS" = "recent" ]; then args+=(--inspect-cams)
+          elif [ -n "$INSPECT_CAMS" ]; then args+=(--inspect-cams "$INSPECT_CAMS"); fi
           python -m pipeline.cli check-sources --out work/source-checks.md "${args[@]}"
           cat work/source-checks.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

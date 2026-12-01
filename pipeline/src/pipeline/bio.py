@@ -343,6 +343,10 @@ CAMS_START = date(2024, 3, 1)  # the forecast archive's first day (docs/DECISION
 CHUNK_DAYS = 10  # days per request: about 60 MB; cost is counted in fields (limit 10 000)
 MAX_QUEUED = 2  # requests waiting at the ADS at once, as for the CDS (`fetch.MAX_QUEUED`)
 _FAILED = {"failed", "rejected", "dismissed"}
+# An identical request the ADS has rejected is not submitted a third time: its days are left
+# alone until someone deletes `state/bio/history.json` (docs/DECISIONS.md, 2026-12-01).
+REJECTION_LIMIT = 2
+_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
 def plan_chunks(missing: list[date], chunk_days: int = CHUNK_DAYS) -> list[list[date]]:
@@ -359,6 +363,49 @@ def plan_chunks(missing: list[date], chunk_days: int = CHUNK_DAYS) -> list[list[
         else:
             chunks.append([day])
     return chunks
+
+
+def failure_reason(remote, max_chars: int = 600) -> str:
+    """Why the ADS failed or rejected a request, in its own words, for the run's log.
+
+    The client raises the job's error (title, traceback, detail) when the results of a failed
+    job are asked for; the job's own log lines are added. Each part is optional: a reason that
+    cannot be read says so instead of raising. The log is public, so anything that looks like an
+    e-mail address is removed."""
+    parts: list[str] = []
+    try:
+        _ = remote.results_ready  # a property: raises the job's error when it failed
+    except Exception as e:  # noqa: BLE001 - the server's explanation is the whole point
+        parts.append(str(e).strip() or type(e).__name__)
+    try:
+        logs = (remote.json.get("metadata") or {}).get("log") or []
+        lines = [str(m[-1]).strip() for m in sorted(logs)[-4:] if m]
+        parts.extend(line for line in lines if line and line not in parts)
+    except Exception:  # noqa: BLE001 - informative only
+        pass
+    text = " | ".join(" ".join(p.split()) for p in parts) or "no reason given by the ADS"
+    return _EMAIL.sub("<email>", text)[:max_chars]
+
+
+def _load_history(state: Path) -> dict:
+    path = state / "history.json"
+    try:
+        data = json.loads(path.read_text()) if path.is_file() else {}
+    except ValueError:
+        data = {}
+    data.setdefault("rejected", {})
+    return data
+
+
+def _save_history(state: Path, history: dict) -> None:
+    tmp = state / "history.json.tmp"
+    tmp.write_text(json.dumps(history, indent=1, sort_keys=True))
+    os.replace(tmp, state / "history.json")
+
+
+def _chunk_key(days: list[date] | list[str]) -> str:
+    ordered = sorted(str(d) for d in days)
+    return f"{ordered[0]}..{ordered[-1]}"
 
 
 @dataclass
@@ -412,23 +459,29 @@ def advance(
     newest first, while fewer than `max_queued` are waiting. The pending requests are in
     `state/pending.json`, rewritten after every change, so a run that is killed after
     submitting still leaves their IDs. A request that is still waiting is left for a later run.
+
+    A failed or rejected request records the ADS's reason in the result and in
+    `state/history.json`, and halves the number of days per request from then on (down to
+    one); an identical request rejected `REJECTION_LIMIT` times is not submitted again.
     """
     state.mkdir(parents=True, exist_ok=True)
     raw = state / "raw"
     raw.mkdir(exist_ok=True)
     pending = _load_pending(state)
+    history = _load_history(state)
     result = FetchResult()
 
     for rid in list(pending):
         try:
-            status = client.get_remote(rid).status
+            remote = client.get_remote(rid)
+            status = remote.status
         except Exception as e:  # noqa: BLE001 - a transient error: look again next run
             log(f"bio {rid}: status not read: {type(e).__name__}: {e}")
             continue
         if status == "successful":
             path = raw / f"{rid}.nc"
             try:
-                client.get_remote(rid).download(str(path))
+                remote.download(str(path))
                 result.saved += reduce_chunk(path, state)
             except Exception as e:  # noqa: BLE001 - expired or unreadable: ask for it again
                 result.failed[rid] = f"{type(e).__name__}: {e}"
@@ -440,28 +493,48 @@ def advance(
             del pending[rid]
             _save_pending(state, pending)
         elif status in _FAILED:
-            result.failed[rid] = f"request {status}"
-            log(f"bio {rid}: {status}")
+            asked = pending[rid]["days"]
+            reason = failure_reason(remote)
+            result.failed[rid] = (
+                f"request {status} ({_chunk_key(asked)}, {len(asked)} days): {reason}"
+            )
+            log(f"bio {rid}: {status}: {reason}")
+            # the cause is probably the size: ask for half as many days next time
+            entry = history["rejected"].setdefault(_chunk_key(asked), {"n": 0})
+            entry.update(n=entry["n"] + 1, status=status, reason=reason[:300])
+            if len(asked) > 1:
+                history["chunk_days"] = min(history.get("chunk_days", chunk_days), len(asked) // 2)
+            _save_history(state, history)
             del pending[rid]
             _save_pending(state, pending)
 
     saved_days = {date.fromisoformat(p.stem) for p in state.glob("*.npz")} | (have or set())
     covered = {date.fromisoformat(d) for job in pending.values() for d in job["days"]}
     missing = [d for d in wanted if d >= CAMS_START and d not in saved_days | covered]
-    for chunk in plan_chunks(missing, chunk_days):
+    size = max(1, min(chunk_days, history.get("chunk_days", chunk_days)))
+    for chunk in plan_chunks(missing, size):
         if len(pending) >= max_queued:
             break
+        key = _chunk_key(chunk)
+        tried = history["rejected"].get(key, {})
+        if tried.get("n", 0) >= REJECTION_LIMIT:
+            result.failed[key] = (
+                f"given up: the ADS rejected this request {tried['n']} times "
+                f"({tried.get('status', 'rejected')}: {tried.get('reason', 'no reason')}); "
+                "delete state/bio/history.json in the store to try again"
+            )
+            log(f"bio {key}: {result.failed[key]}")
+            continue
         try:
             remote = client.submit(ADS_COLLECTION, build_request(chunk))
         except Exception as e:  # noqa: BLE001 - the cause is probably shared: stop for this run
-            key = f"{chunk[0]}..{chunk[-1]}"
             result.failed[key] = f"{type(e).__name__}: {e}"
             log(f"bio {key}: not submitted: {result.failed[key]}")
             break
         pending[remote.request_id] = {"days": [d.isoformat() for d in chunk]}
         _save_pending(state, pending)
         result.submitted.append(remote.request_id)
-        log(f"bio {remote.request_id}: submitted {chunk[0]}..{chunk[-1]}")
+        log(f"bio {remote.request_id}: submitted {chunk[0]}..{chunk[-1]} ({len(chunk)} days)")
     _save_pending(state, pending)
     result.pending = {rid: job["days"] for rid, job in pending.items()}
     return result
@@ -608,6 +681,7 @@ def run_bio_daily(
     state = work / "bio"
     state.mkdir(parents=True, exist_ok=True)
     store.get(STATE_PREFIX + "pending.json", state / "pending.json")
+    store.get(STATE_PREFIX + "history.json", state / "history.json")
     stored = {
         k.removeprefix(STATE_PREFIX): v for k, v in store.list(STATE_PREFIX).items()
         if k.endswith(".npz")
@@ -618,8 +692,9 @@ def run_bio_daily(
         run.fetch = advance(client, [date.fromisoformat(d) for d in dates], state, log, have=have)
         for day in run.fetch.saved:  # the days first, then the requests that produced them
             store.put(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
-        if (state / "pending.json").is_file():
-            store.put(STATE_PREFIX + "pending.json", state / "pending.json")
+        for name in ("history.json", "pending.json"):  # what was learned, then what is queued
+            if (state / name).is_file():
+                store.put(STATE_PREFIX + name, state / name)
         have |= set(run.fetch.saved)
         log(
             f"bio: {len(run.fetch.saved)} days collected, {len(run.fetch.submitted)} requests "
