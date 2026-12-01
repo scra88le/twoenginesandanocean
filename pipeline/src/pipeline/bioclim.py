@@ -475,8 +475,9 @@ def apply_to_out(
         )
         human = bio.human_world_tw(out / "clim" / frame / "human_q.png")
         if not bio.patch_zonal(
-            out / "clim" / "zonal" / f"{frame}.json", fr.stats["world_gpp_tw"], human
-        ):
+            out / "clim" / "zonal" / f"{frame}.json", fr.stats["world_gpp_tw"], human,
+            bio_block(typ, newest, basis)["label"],
+        ):  # fmt: skip
             log(f"::warning::bio-clim {frame}: no clim/zonal/{frame}.json for the strip's numbers")
         counts["stats"][frame] = fr.stats
         s = fr.stats

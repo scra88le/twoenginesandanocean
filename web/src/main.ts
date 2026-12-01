@@ -203,7 +203,7 @@ class App {
         const buf = await this.loadChunk(tileUrl(DATA, clim!.points!, { frame: this.frame, tx: pin.tx, ty: pin.ty }));
         const codes = pointCodes(buf, points!.fields, points!.tile, pin.k);
         if (request !== this.pinRequest) return;
-        this.readout.showTable(readoutItems(this.manifest, codes));
+        this.readout.showTable(readoutItems(this.manifest, codes, climate));
         this.readout.showFlow(flowValues(this.manifest, codes));
         document.body.dataset.readout = `${pin.tx}_${pin.ty}_${pin.k}@${this.frame}`;
       } catch {
@@ -224,7 +224,7 @@ class App {
       return;
     }
     if (request !== this.pinRequest) return;
-    this.readout.showTable(readoutItems(this.manifest, codes));
+    this.readout.showTable(readoutItems(this.manifest, codes, climate));
     this.readout.showFlow(flowValues(this.manifest, codes));
     document.body.dataset.readout = `${pin.tx}_${pin.ty}_${pin.k}@${date}`;
   }
@@ -611,6 +611,7 @@ class App {
       void this.updateReadout();
       void this.updateZonal();
     }
+    this.timebar?.setClimateLabel(meta.climate_label ?? null);
     const frame = this.frame;
     const view = mode === 'anom' ? anomalyView(meta) : meta;
     const clim = this.manifest.clim;

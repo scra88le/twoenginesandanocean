@@ -124,6 +124,10 @@ test('the strip shows biosphere power with human power as a share of it, as the 
   expect(bio).toMatchObject({ label: 'Biosphere power', symbol: '⟨GPP⟩', layer: 'bio_gpp' });
   expect(bio.value).toBe('0.31 W m⁻² (158 TW) · humans ≈ 12 % of it');
   expect(bio.formula).toMatch(/gross primary production/i);
+  // a Climate frame names its own period: the other items are 1991–2020 means
+  z.global.bio_period = 'CAMS 2025–2026';
+  expect(stripItems(z, '07').find((i) => i.id === 'bio')!.symbol).toBe('⟨GPP⟩ · CAMS 2025–2026');
+  delete z.global.bio_period;
   // no human layers for the date: the power is shown, the share is not made up
   delete z.global.human_share_pct;
   delete z.global.human_tw;

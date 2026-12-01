@@ -36,6 +36,7 @@ export interface ZonalGlobal {
   bio_gpp_tw?: number;
   human_tw?: number;
   human_share_pct?: number;
+  bio_period?: string; // Climate frames: "CAMS 2025–2026", the period the biosphere item averages
   // Year frame only, for the overview infographic (docs/PROPOSALS-v2.md F13). Each is absent if
   // the pipeline didn't have the field (`lw_up` and `asr_atm` need the `str` climatology).
   asr_sfc?: number;
@@ -242,7 +243,7 @@ export function stripItems(z: Zonal | null, frame: Frame | null): StripItem[] {
   // The biosphere's power and humanity's share of it: both computed by the pipeline.
   const share = g?.human_share_pct === undefined ? '' : ` · humans ≈ ${f0(g.human_share_pct)} % of it`;
   items.push({
-    id: 'bio', label: 'Biosphere power', symbol: '⟨GPP⟩', layer: 'bio_gpp',
+    id: 'bio', label: 'Biosphere power', symbol: g?.bio_period ? `⟨GPP⟩ · ${g.bio_period}` : '⟨GPP⟩', layer: 'bio_gpp',
     value: g?.bio_gpp === undefined || g.bio_gpp_tw === undefined
       ? '—'
       : `${g.bio_gpp.toFixed(2)} W m⁻² (${f0(g.bio_gpp_tw)} TW)${share}`,

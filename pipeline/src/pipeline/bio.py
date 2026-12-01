@@ -633,11 +633,15 @@ def _derived():
     return derived
 
 
-def patch_zonal(path: Path, gpp_tw: float, human_tw: float | None) -> bool:
+def patch_zonal(
+    path: Path, gpp_tw: float, human_tw: float | None, period: str | None = None
+) -> bool:
     """Add the biosphere's numbers to a frame's or date's zonal JSON (`zonal/{date}.json`,
     `clim/zonal/{frame}.json`), under `global`: `bio_gpp_tw` (world GPP, TW), `bio_gpp` (the
     same as a mean over the whole Earth, W m-2) and, if human power is known, `human_tw` and
-    `human_share_pct` (human primary power as a per cent of GPP). The strip only displays them.
+    `human_share_pct` (human primary power as a per cent of GPP). A Climate frame also gets
+    `bio_period` ("CAMS 2025–2026"): its other global means are 1991-2020 ERA5, and the strip
+    must not suggest the biosphere's are. The strip only displays all of this.
     False if the file is not there; the rest of the file is kept as it is."""
     from . import derived
 
@@ -647,8 +651,10 @@ def patch_zonal(path: Path, gpp_tw: float, human_tw: float | None) -> bool:
     g = z.setdefault("global", {})
     g["bio_gpp_tw"] = round(float(gpp_tw), 3)
     g["bio_gpp"] = round(derived.earth_mean_from_tw(gpp_tw), 4)
-    for k in ("human_tw", "human_share_pct"):
+    for k in ("human_tw", "human_share_pct", "bio_period"):
         g.pop(k, None)  # a stale share must not outlive the numbers it came from
+    if period:
+        g["bio_period"] = period
     share = None if human_tw is None else derived.share_pct(human_tw, gpp_tw)
     if share is not None:
         g["human_tw"] = round(float(human_tw), 3)

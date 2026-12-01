@@ -537,6 +537,7 @@ def test_the_date_s_zonal_file_gains_biosphere_power_and_keeps_the_rest(tmp_path
     assert g["bio_gpp"] == pytest.approx(derived.earth_mean_from_tw(100.0), abs=1e-3)  # W m-2
     assert (g["asr_toa"], g["olr"], g["j_conv"]) == (242.0, 240.0, 101.0)  # untouched
     assert "human_share_pct" not in g  # no human layers published: no share, not a made-up one
+    assert "bio_period" not in g  # a day is a day: only Climate frames carry a period
     assert "bio_gpp" not in zonal_global(tmp_path, "2026-11-02")  # not patched, not touched
 
 

@@ -459,6 +459,7 @@ def test_the_index_the_manifest_and_the_strip_are_updated_and_the_manifest_comes
     z = json.loads((out / "clim" / "zonal" / "07.json").read_text())["global"]
     assert z["bio_gpp_tw"] == pytest.approx(100.0, abs=0.01)
     assert z["human_share_pct"] == pytest.approx(18.7, rel=0.03)  # of 100 TW
+    assert z["bio_period"] == "CAMS 2025–2026"  # the strip's other means are 1991-2020
     assert z["asr_toa"] == 242.0
 
 

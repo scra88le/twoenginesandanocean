@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
-import { infoSections, maskLabel } from '../src/info';
+import { infoSections, lowerFirst, maskLabel } from '../src/info';
 import type { Manifest } from '../src/manifest';
 import { menuGroups } from '../src/menu';
 
@@ -99,4 +99,10 @@ test('layers without a mask have no grey-cells section', () => {
 test('mask label is the first clause', () => {
   expect(maskLabel('Ocean and sea ice: the model ignores storage.')).toBe('Ocean and sea ice');
   expect(maskLabel('Where LE + H is below 10 W m⁻². More text.')).toBe('Where LE + H is below 10 W m⁻²');
+});
+
+test('a mask clause continues the legend sentence without losing the case of units and symbols', () => {
+  expect(lowerFirst('Ocean and sea ice (land only), and below 10 W m⁻²')).toBe('ocean and sea ice (land only), and below 10 W m⁻²');
+  expect(lowerFirst('Where LE + H is below 10 W m⁻²')).toBe('where LE + H is below 10 W m⁻²');
+  expect(lowerFirst('ERA5 has no value')).toBe('ERA5 has no value'); // an acronym stays
 });

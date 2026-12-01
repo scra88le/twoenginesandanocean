@@ -1,6 +1,6 @@
 import { cssGradient } from './colormaps';
 import { formatReading, prettyUnits } from './format';
-import { maskLabel } from './info';
+import { lowerFirst, maskLabel } from './info';
 import type { LayerMeta } from './manifest';
 import { ticks, type DisplayScale } from './scale';
 
@@ -57,7 +57,7 @@ export class Legend {
       p.textContent = text;
       notes.append(p);
     };
-    if (meta.info.mask) note('note-mask', `Grey: ${maskLabel(meta.info.mask).toLowerCase()}`);
+    if (meta.info.mask) note('note-mask', `Grey: ${lowerFirst(maskLabel(meta.info.mask))}`);
     if (meta.hatch_zero) note('note-hatch', 'Hatched: clamped at zero');
     if (meta.display === 'auto') note('note-auto', "Colour range: this day's 2nd–98th percentile");
     for (const text of extra) note('note-extra', text);
@@ -107,7 +107,7 @@ export class Legend {
     if (!this.meta) return;
     if (v === null) this.value.textContent = 'Hover over the map for a value';
     else if (masked)
-      this.value.textContent = `Not shown here: ${maskLabel(this.meta.info.mask ?? 'masked').toLowerCase()}`;
+      this.value.textContent = `Not shown here: ${lowerFirst(maskLabel(this.meta.info.mask ?? 'masked'))}`;
     else this.value.textContent = formatReading(v, this.meta.units, this.meta.encode, this.signed);
   }
 }

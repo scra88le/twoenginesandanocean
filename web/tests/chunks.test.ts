@@ -3,7 +3,7 @@ import { expect, test } from 'vitest';
 import { parseSeries, pointCodes, seriesCodes, tileOf } from '../src/chunks';
 import { cellIndex } from '../src/grid';
 import type { Manifest } from '../src/manifest';
-import { formatPlace, readoutItems, seriesData } from '../src/readout';
+import { climateChartTitle, formatPlace, readoutItems, seriesData } from '../src/readout';
 
 // Fixtures from pipeline/scripts/make_web_fixtures.py, written by the real pipeline.
 const root = new URL('../e2e/fixtures/data/', import.meta.url);
@@ -104,4 +104,22 @@ test('a chunk from before later fields were added reads them as no data', () => 
   expect(later.get('human_work')).toBe(0);
   expect(later.get('human_heat')).toBe(0);
   expect(() => pointCodes(new ArrayBuffer(full.byteLength + 800), points.fields, 20, 0)).toThrow(/bytes/);
+});
+
+test('the 12-month chart is titled with the own Climate period of the layer', () => {
+  const t = { title: 'Biosphere power, GPP', units: 'W m-2' };
+  expect(climateChartTitle(t, '1991-2020')).toBe('Biosphere power, GPP (W m⁻²), 1991–2020 monthly means');
+  expect(climateChartTitle({ ...t, climate_label: 'CAMS 2025–2026' }, '1991-2020')).toBe(
+    'Biosphere power, GPP (W m⁻²), CAMS 2025–2026, typical months',
+  );
+});
+
+test('in Climate mode a row names its own period when its layers have one', () => {
+  const m = structuredClone(manifest);
+  m.layers.bio_gpp = { ...m.layers.asr_sfc!, climate_label: 'CAMS 2025–2026' };
+  const codes = new Map<string, number>();
+  const rows = (climate: boolean) => readoutItems(m, codes, climate);
+  expect(rows(true).find((r) => r.label === 'Engine three')!.period).toBe('CAMS 2025–2026');
+  expect(rows(true).find((r) => r.label === 'Fuel')!.period).toBeUndefined(); // 1991–2020 rows say nothing
+  expect(rows(false).every((r) => r.period === undefined)).toBe(true); // a day is a day
 });
