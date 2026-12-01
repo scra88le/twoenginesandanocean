@@ -719,3 +719,18 @@ The Daily build of 15:26 (`bio_wait` 90) waited the whole 90 minutes for `f88fc3
 - **Not changed, for you to decide:** the Daily build could skip the wait altogether (`bio_wait` 0) and only collect and submit, since a wait that ends in nothing costs 25 minutes of a runner and holds the build's concurrency group for it.
 
 Statements corrected in `CLAUDE.md`, `DEPLOY.md`, `daily.yml` and the `bio.py` comments; the 2026-12-01 and Step 0 entries above are left as written, as a record of what was believed.
+
+
+## 2026-12-02: the climate job asks the ADS for spans of six months, and backfills the daily layers
+
+The ADS's queue, not its work, is what takes time (above), and its one queued slot is shared by the daily `bio` job and `bio-climatology`. As built, the climate job asked for 32 monthly requests and the daily job for about five of 30 days each, in the same queue, with a wait of minutes to hours per request: weeks.
+
+**Decisions**
+
+- **A CAMS request for the climate job is up to six calendar months** (`bioclim.SPAN_MONTHS`; `--span-months`). Six months is about 1.6 GB (the probe: 8.8 MB a day) and 1 100 of the 10 000 fields, and the record of 32 months is **six requests instead of 32**. A year (three requests) would be about 3.3 GB: I kept six because a failed download of a large file costs a whole queue wait. A rejection for any reason but the queue limit halves the span (down to one month), as for the daily job.
+- **The same pass saves the published dates' days.** `reduce_cams_span` reads each downloaded span day by day, adds each day to its month's mean, and, for the days of the manifest's dates that are not already in `state/bio/v2/`, saves the day (regridded, the layout the daily job reads). So the window's complete months are backfilled by the climate job's downloads, and the daily job needs no request for them.
+- **The daily job asks only for the month that is still going** (`bio.climate_owns_before`; a month whose last day is the newest published date counts as complete). It no longer queues requests for older window days, so the two jobs do not fetch the same days twice or take each other's slot. **Consequence:** until the Biosphere climate frames workflow has run, window dates in complete months have no biosphere layers. The ten dates of 2026-11-15 to 24 are in the current month and come from the daily job; July to October, and early November once November is complete, come from the climate job. Run the climate workflow first.
+- **A month that comes back short of days is not saved** (it would be a biased typical month) and now counts toward the same give-up limit as a rejection (two), so a day the ADS truly lacks cannot make the job ask for ever. The other months in the span are saved.
+- **Not changed:** ERA5 for the same months is still one request per year, which the CDS can queue for hours; it is never waited for and does not use the ADS slot.
+
+**Not checked:** that the ADS accepts a six-month request of about 1.6 GB (it may reject it, in which case the span halves); the runner's disk and time for such a download (the workflow prints `df -h` before and after); the time to regrid up to 180 window days (three fields each) in one run. All of this is tested only against fakes and small synthetic files.

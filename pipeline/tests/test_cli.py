@@ -226,8 +226,9 @@ def test_bio_climatology_needs_a_store_checks_both_keys_and_is_red_only_on_a_fai
 
     seen = {}
 
-    def fake_run(store, out, work, ads, cds, basis, force, wait_s, log):
-        seen.update(store=store, ads=ads, cds=cds, basis=basis, force=force, wait_s=wait_s)
+    def fake_run(store, out, work, ads, cds, basis, force, wait_s, log, span):
+        seen.update(store=store, ads=ads, cds=cds, basis=basis, force=force, wait_s=wait_s,
+                    span=span)  # fmt: skip
         return bioclim.ClimRun(
             cams=bioclim.Advance(failed=seen.get("failed", {})),
             era5=bioclim.Advance(),
@@ -241,11 +242,14 @@ def test_bio_climatology_needs_a_store_checks_both_keys_and_is_red_only_on_a_fai
     assert main(["bio-climatology"]) == 2 and "store" in capsys.readouterr().err.lower()
     assert main(["bio-climatology", "--store", "s3://b"]) == 0
     assert seen == {"store": "store:s3://b", "ads": "ads-client", "cds": "cds-client",
-                    "basis": None, "force": False, "wait_s": 3600.0}  # fmt: skip
+                    "basis": None, "force": False, "wait_s": 3600.0,
+                    "span": bioclim.SPAN_MONTHS}  # fmt: skip
     assert "frames are up to date" in capsys.readouterr().out
     seen["waiting"] = ["ERA5 2025-01"]
     assert main(["bio-climatology", "--store", "s3://b", "--force", "--wait-minutes", "5"]) == 0
     assert seen["force"] is True and seen["wait_s"] == 300.0  # unfinished is not a failure
+    main(["bio-climatology", "--store", "s3://b", "--span-months", "3"])
+    assert seen["span"] == 3
     assert "run it again" in capsys.readouterr().out
     seen["failed"] = {"2025-02": "2025-02 rejected: request too large"}
     assert main(["bio-climatology", "--store", "s3://b"]) == 1

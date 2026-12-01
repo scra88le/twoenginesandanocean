@@ -4,9 +4,13 @@ name: Biosphere climate frames
 # of the CAMS record (every complete month from March 2024; a calendar month needs at least two).
 # Run it by hand, and again until its log ends with "frames are up to date":
 #
-#  - CAMS goes one calendar month at a time (the ADS's limit is one queued request), waiting up to
-#    `wait_minutes` for each in turn; each month is reduced to its mean 0.5 degree fluxes and kept
-#    in the store (state/bio/clim/), so a run that is cut short loses nothing.
+#  - CAMS goes in spans of up to six calendar months a request (the ADS takes one queued request
+#    at a time and its queue is what takes the time, so the fewer requests the better: the record
+#    is six), waiting up to `wait_minutes` for the one it submitted. Each month in a download is
+#    reduced to its mean 0.5 degree fluxes and kept in the store (state/bio/clim/), and the same
+#    pass saves the days of the published dates (state/bio/v2/), which is how the daily
+#    layers of every complete month are backfilled: the Daily build asks only for the month that
+#    is still going. A run that is cut short loses nothing.
 #  - ERA5 monthly means of ssr and slhf for the same months (for bio_eff and bio_wue) go to the
 #    CDS, which can queue for hours: the run never waits for them, it remembers their request IDs
 #    in the store and collects them on the next run.
