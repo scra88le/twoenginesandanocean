@@ -216,3 +216,37 @@ def test_check_sources_writes_the_report_and_survives_dead_catalogues(
     assert report.startswith("# Source checks") and "HTTP 403" in report
     assert "not installed" in report and "HTTP 200" in report  # the other checks still ran
     assert report in capsys.readouterr().out
+
+
+def test_bio_climatology_needs_a_store_checks_both_keys_and_is_red_only_on_a_failed_request(
+    monkeypatch, capsys
+):
+    from pipeline import bio, bioclim
+    from pipeline.cli import main
+
+    seen = {}
+
+    def fake_run(store, out, work, ads, cds, basis, force, wait_s, log):
+        seen.update(store=store, ads=ads, cds=cds, basis=basis, force=force, wait_s=wait_s)
+        return bioclim.ClimRun(
+            cams=bioclim.Advance(failed=seen.get("failed", {})),
+            era5=bioclim.Advance(),
+            waiting_for=seen.get("waiting", []),
+        )
+
+    monkeypatch.setattr(bioclim, "run_bio_climatology", fake_run)
+    monkeypatch.setattr(bio, "client", lambda: "ads-client")
+    monkeypatch.setattr("pipeline.fetch.client", lambda: "cds-client")
+    monkeypatch.setattr("pipeline.store.open_store", lambda url: f"store:{url}")
+    assert main(["bio-climatology"]) == 2 and "store" in capsys.readouterr().err.lower()
+    assert main(["bio-climatology", "--store", "s3://b"]) == 0
+    assert seen == {"store": "store:s3://b", "ads": "ads-client", "cds": "cds-client",
+                    "basis": None, "force": False, "wait_s": 3600.0}  # fmt: skip
+    assert "frames are up to date" in capsys.readouterr().out
+    seen["waiting"] = ["ERA5 2025-01"]
+    assert main(["bio-climatology", "--store", "s3://b", "--force", "--wait-minutes", "5"]) == 0
+    assert seen["force"] is True and seen["wait_s"] == 300.0  # unfinished is not a failure
+    assert "run it again" in capsys.readouterr().out
+    seen["failed"] = {"2025-02": "2025-02 rejected: request too large"}
+    assert main(["bio-climatology", "--store", "s3://b"]) == 1
+    assert "::error::bio-climatology 2025-02" in capsys.readouterr().err

@@ -203,7 +203,7 @@ def test_human_layers_have_a_kind():
 BIO = ("bio_gpp", "bio_reco", "bio_nee")
 
 
-def test_the_biosphere_layers_are_group_6_flows_for_today_only():
+def test_the_biosphere_layers_are_group_6_flows_with_climate_and_today():
     from pipeline.layers import BIO as layers_bio
 
     assert layers_bio == BIO
@@ -211,13 +211,14 @@ def test_the_biosphere_layers_are_group_6_flows_for_today_only():
         s = LAYERS[lid]
         assert s.group == 6 and s.kind == "flow" and s.units == "W m-2"
         assert s.anomaly is False and s.anomaly_encode is None  # no 1991-2020 record (F16)
-        assert s.modes == ("today",) and s.default_mode == "today"  # Climate frames: milestone 29
+        # typical months of the CAMS record, and the days; no "Today vs normal": too short a record
+        assert s.modes == ("climate", "today") and s.default_mode == "today"
         assert s.uv_encode is None and not s.log
     assert LAYERS["bio_reco"].advanced
     assert not LAYERS["bio_gpp"].advanced and not LAYERS["bio_nee"].advanced
 
 
-def test_the_two_derived_biosphere_layers_are_advanced_ratios_for_today_for_now():
+def test_the_two_derived_biosphere_layers_are_advanced_ratios():
     from pipeline.layers import BIO_ALL, BIO_DERIVED, LATE_POINT_GENERATIONS
 
     assert BIO_DERIVED == ("bio_eff", "bio_wue") and BIO_ALL == (*BIO, *BIO_DERIVED)
@@ -226,7 +227,7 @@ def test_the_two_derived_biosphere_layers_are_advanced_ratios_for_today_for_now(
         s = LAYERS[lid]
         assert s.group == 6 and s.kind == "ratio" and s.units == units and s.advanced
         assert s.anomaly is False and s.colour == "viridis" and not s.log
-        assert s.modes == ("today",)  # until the bio climatology publishes frames (part B)
+        assert s.modes == ("climate", "today") and s.default_mode == "today"
         assert 0 < s.resolution <= (s.display[1] - s.display[0]) / 1000
         assert (s.encode[1] - s.encode[0]) / s.resolution <= 65_533
     assert LAYERS["bio_eff"].display == (0, 3) and LAYERS["bio_wue"].display == (0, 0.1)

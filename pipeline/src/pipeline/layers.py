@@ -335,7 +335,7 @@ ANOMALY_DISPLAY: dict[str, float] = {
 }  # fmt: skip
 
 
-# The land biosphere (group 6, from CAMS): Today only until its typical months exist.
+# The land biosphere (group 6, from CAMS): Today, and Climate frames of the record's typical months.
 BIO = ("bio_gpp", "bio_reco", "bio_nee")  # from CAMS alone
 BIO_DERIVED = ("bio_eff", "bio_wue")  # `bio_gpp` over the day's `asr_sfc` and `lh` (milestone 29)
 BIO_ALL = BIO + BIO_DERIVED  # everything the `bio` job builds and the ERA5 build leaves alone
@@ -350,8 +350,8 @@ TODAY_ONLY = ("flux_e",)
 
 def _modes(s: LayerSpec) -> tuple[tuple[str, ...], str | None]:
     """The timescales the UI offers for a layer, and the one it opens in."""
-    if s.id in BIO_ALL:  # typical months come with the bio climatology (milestone 29, part B)
-        return ("today",), "today"
+    if s.id in BIO_ALL:  # typical months of the CAMS record, and the days; no "Today vs normal"
+        return ("climate", "today"), "today"  # (the record is too short for a normal)
     if not s.anomaly:  # the human layers: typical months of present-day use, and the days
         return ("climate", "today"), "today"
     if s.id in CLIMATE_ONLY:

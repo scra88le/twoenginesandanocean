@@ -79,8 +79,11 @@ _BIO_ENERGY = (
 )
 _BIO_MASK = "Ocean and sea ice: the layer is land only (ERA5's land-sea mask)."
 _BIO_NO_ANOMALY = (
-    "No anomaly and no Climate mode yet: the CAMS record starts in March 2024, far short of a "
-    "1991–2020 normal."
+    "No anomaly: the CAMS record starts in March 2024, far short of a 1991–2020 normal. Climate "
+    "mode shows typical months of that record instead (each calendar month averaged over the "
+    "complete months the record has of it, at least two; the legend names the years), and it is "
+    "not a 1991–2020 mean. The ratios' Climate frames divide the same months' means of sunlight "
+    "or latent heat from ERA5, not the 1991–2020 ones."
 )
 
 _SUM = f"{_DAILY}: daily sum of hourly accumulations, divided by 86 400 s"
