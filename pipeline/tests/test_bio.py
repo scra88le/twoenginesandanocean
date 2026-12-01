@@ -35,12 +35,21 @@ def test_either_missing_is_an_error_that_names_the_pair(missing):
 # ---- the request ------------------------------------------------------------------------
 
 
+def test_the_request_has_exactly_the_keys_the_ads_accepted_in_the_live_probe():
+    # run 46473592385 (2026-11-30): estimate_costs rejected `time`, then accepted exactly these.
+    # The first production run sent `time` anyway and failed with "Invalid key name: 'time'".
+    from datetime import date
+
+    request = bio.build_request([date(2026, 11, 1), date(2026, 11, 10)])
+    assert set(request) == {"variable", "date", "leadtime_hour", "data_format"}
+
+
 def test_the_request_is_the_00_utc_run_at_steps_0_and_24():
     from datetime import date
 
     request = bio.build_request([date(2026, 11, 1), date(2026, 11, 2)])
     assert request["date"] == ["2026-11-01/2026-11-02"]
-    assert request["time"] == ["00:00"]
+    assert "time" not in request  # the 00 UTC run is the only one the dataset has
     assert request["leadtime_hour"] == ["0", "24"]
     assert request["data_format"] == "netcdf"
     assert request["variable"] == list(bio.ACCUMULATED.values())
@@ -237,20 +246,20 @@ def test_the_report_leaves_out_who_the_key_belongs_to(tmp_path):
 
 
 def test_a_key_the_form_does_not_have_is_dropped_and_the_request_validated_again(tmp_path):
-    ads = FakeAds(_cams_file(tmp_path / "cams.nc"), invalid_keys=["time"])
+    ads = FakeAds(_cams_file(tmp_path / "cams.nc"), invalid_keys=["leadtime_hour"])
     text = _probe(ads, tmp_path)
     (_, _, request), = [c for c in ads.calls if isinstance(c, tuple)]
-    assert "time" not in request and request["leadtime_hour"] == ["0", "24"]
-    assert "dropped `time`" in text
+    assert "leadtime_hour" not in request and request["data_format"] == "netcdf"
+    assert "dropped `leadtime_hour`" in text
     assert "`aco2gpp`" in text  # and it went on to download and describe
 
 
 def test_several_invalid_keys_are_dropped_in_turn(tmp_path):
-    ads = FakeAds(_cams_file(tmp_path / "cams.nc"), invalid_keys=["time", "leadtime_hour"])
+    ads = FakeAds(_cams_file(tmp_path / "cams.nc"), invalid_keys=["data_format", "leadtime_hour"])
     text = _probe(ads, tmp_path)
     (_, _, request), = [c for c in ads.calls if isinstance(c, tuple)]
-    assert not {"time", "leadtime_hour"} & set(request)
-    assert "dropped `time`" in text and "dropped `leadtime_hour`" in text
+    assert not {"data_format", "leadtime_hour"} & set(request)
+    assert "dropped `data_format`" in text and "dropped `leadtime_hour`" in text
 
 
 def test_an_invalid_request_that_is_not_a_bad_key_is_reported_and_not_submitted(tmp_path):

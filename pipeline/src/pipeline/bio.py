@@ -37,7 +37,6 @@ PROBE_EXTRA = (
     # GPP + Reco (docs/DECISIONS.md, 2026-11-30)
     "gpp_coefficient_from_biogenic_flux_adjustment_system",
 )
-RUN_TIME = "00:00"  # UTC; the day's forecast is the 00 UTC run
 STEPS_H = ("0", "24")
 
 
@@ -62,12 +61,15 @@ def client():
 
 
 def build_request(days: list[date], variables: list[str] | None = None) -> dict:
-    """The ADS request for the 00 UTC forecasts of consecutive `days`, steps 0 and 24 h."""
+    """The ADS request for the 00 UTC forecasts of consecutive `days`, steps 0 and 24 h.
+
+    There is no `time` key: the dataset's form does not have one (the 00 UTC run is the only
+    run), and a request that carries it is refused with "Invalid key name: 'time'". The keys
+    are exactly those the live probe's `estimate_costs` accepted (docs/DECISIONS.md)."""
     first, last = min(days), max(days)
     return {
         "variable": list(variables if variables is not None else ACCUMULATED.values()),
         "date": [f"{first.isoformat()}/{last.isoformat()}"],
-        "time": [RUN_TIME],
         "leadtime_hour": list(STEPS_H),
         "data_format": "netcdf",
     }
