@@ -82,6 +82,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-dates", type=int, default=None, help="dates to patch in this run (default 15)"
     )
     bio_p.add_argument(
+        "--wait-minutes",
+        type=float,
+        default=25.0,
+        help="minutes to wait for the ADS's requests, one at a time, before leaving what is "
+        "still queued for the next run (default 25; 0 never waits)",
+    )
+    bio_p.add_argument(
         "--basis",
         choices=("co2", "carbon"),
         default=None,
@@ -302,7 +309,7 @@ def _bio(args: argparse.Namespace) -> int:
         open_store(args.store), args.out, args.work,
         None if args.rebuild else bio.client(),
         args.max_dates if args.max_dates is not None else bio.MAX_DATES,
-        args.basis, args.force, log,
+        args.basis, args.force, log, wait_s=args.wait_minutes * 60,
     )  # fmt: skip
     print(f"bio: patched {len(run.patched)} dates, skipped {len(run.skipped)}")
     for day, why in run.skipped.items():

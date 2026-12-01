@@ -12,9 +12,11 @@ name: Daily build
 #
 # Then a third job, the land biosphere (pipeline.bio): CAMS gross primary production and
 # respiration from the Atmosphere Data Store for the published dates, added to their layers,
-# point chunks and series. It never waits on the ADS queue: requests are remembered in the store
-# (state/bio/pending.json) and collected on a later run, so a backfill takes several runs. A
-# failure here leaves every date published without these layers, never the other way round.
+# point chunks and series. The ADS takes one queued request at a time and each runs for about
+# half a minute, so the job waits for them one after another, at most 25 minutes (--wait-minutes);
+# a request still queued then is remembered in the store (state/bio/pending.json) and collected
+# on a later run. Each run patches at most 15 dates. A failure here leaves every date published
+# without these layers, never the other way round.
 # Skipped, with a notice, until the ADS secrets are set.
 #
 # Setup: docs/DEPLOY.md. Needs these in Settings > Secrets and variables > Actions:

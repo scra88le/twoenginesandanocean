@@ -12,6 +12,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import zipfile
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -341,11 +342,20 @@ def day_layers(
 
 CAMS_START = date(2024, 3, 1)  # the forecast archive's first day (docs/DECISIONS.md, 2026-11-30)
 CHUNK_DAYS = 10  # days per request: about 60 MB; cost is counted in fields (limit 10 000)
-MAX_QUEUED = 2  # requests waiting at the ADS at once, as for the CDS (`fetch.MAX_QUEUED`)
+# A request takes about half a minute to run (a one-day request: 30 s, 2026-11-30). The ADS
+# allows one queued request at a time, so a backfill of 100 days is ten requests in a row:
+# the job waits for each, up to `wait_s` in all, instead of taking ten daily runs.
+POLL_S = 30.0
+# Requests waiting at the ADS at once. ONE: with two submitted together, both were rejected with
+# "Maximum number queued requests for this dataset has been reached. Please configure your
+# scripts to request data sequentially" (run 46614446034, read with `inspect_cams`,
+# docs/DECISIONS.md 2026-12-01). The CDS takes two (`fetch.MAX_QUEUED`); the ADS does not.
+MAX_QUEUED = 1
 _FAILED = {"failed", "rejected", "dismissed"}
 # An identical request the ADS has rejected is not submitted a third time: its days are left
 # alone until someone deletes `state/bio/history.json` (docs/DECISIONS.md, 2026-12-01).
 REJECTION_LIMIT = 2
+_QUEUE_LIMIT = re.compile(r"queued requests|sequentially", re.IGNORECASE)
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
 
@@ -495,16 +505,23 @@ def advance(
         elif status in _FAILED:
             asked = pending[rid]["days"]
             reason = failure_reason(remote)
-            result.failed[rid] = (
-                f"request {status} ({_chunk_key(asked)}, {len(asked)} days): {reason}"
-            )
             log(f"bio {rid}: {status}: {reason}")
-            # the cause is probably the size: ask for half as many days next time
-            entry = history["rejected"].setdefault(_chunk_key(asked), {"n": 0})
-            entry.update(n=entry["n"] + 1, status=status, reason=reason[:300])
-            if len(asked) > 1:
-                history["chunk_days"] = min(history.get("chunk_days", chunk_days), len(asked) // 2)
-            _save_history(state, history)
+            if _QUEUE_LIMIT.search(reason):
+                # another request of ours (or the account's) was still queued: not the request's
+                # fault, so it is asked for again unchanged, and the run is not red for it
+                log(f"bio {rid}: the ADS's queue limit; asking for the same days again")
+            else:
+                result.failed[rid] = (
+                    f"request {status} ({_chunk_key(asked)}, {len(asked)} days): {reason}"
+                )
+                # the cause is probably the size: ask for half as many days next time
+                entry = history["rejected"].setdefault(_chunk_key(asked), {"n": 0})
+                entry.update(n=entry["n"] + 1, status=status, reason=reason[:300])
+                if len(asked) > 1:
+                    history["chunk_days"] = min(
+                        history.get("chunk_days", chunk_days), len(asked) // 2
+                    )
+                _save_history(state, history)
             del pending[rid]
             _save_pending(state, pending)
 
@@ -649,6 +666,11 @@ def run_bio_daily(
     basis: str | None = None,
     force: bool = False,
     log: Callable[[str], None] = lambda _m: None,
+    wait_s: float = 0.0,
+    poll_s: float = POLL_S,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], float] = time.monotonic,
+    chunk_days: int = CHUNK_DAYS,
 ) -> BioRun:
     """The daily job's biosphere step, on a runner that is gone afterwards.
 
@@ -689,13 +711,24 @@ def run_bio_daily(
     have = {date.fromisoformat(n.removesuffix(".npz")) for n in stored}
 
     if client is not None:
-        run.fetch = advance(client, [date.fromisoformat(d) for d in dates], state, log, have=have)
-        for day in run.fetch.saved:  # the days first, then the requests that produced them
-            store.put(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
-        for name in ("history.json", "pending.json"):  # what was learned, then what is queued
-            if (state / name).is_file():
-                store.put(STATE_PREFIX + name, state / name)
-        have |= set(run.fetch.saved)
+        wanted = [date.fromisoformat(d) for d in dates]
+        deadline = now() + wait_s
+        run.fetch = FetchResult()
+        while True:
+            step = advance(client, wanted, state, log, chunk_days=chunk_days, have=have)
+            run.fetch.saved += step.saved
+            run.fetch.submitted += step.submitted
+            run.fetch.failed.update(step.failed)
+            run.fetch.pending = step.pending
+            for day in step.saved:  # the days first, then the requests that produced them
+                store.put(f"{STATE_PREFIX}{day}.npz", state / f"{day}.npz")
+            for name in ("history.json", "pending.json"):  # what was learned, then what is queued
+                if (state / name).is_file():
+                    store.put(STATE_PREFIX + name, state / name)
+            have |= set(step.saved)
+            if not step.pending or now() >= deadline:
+                break
+            sleep(poll_s)
         log(
             f"bio: {len(run.fetch.saved)} days collected, {len(run.fetch.submitted)} requests "
             f"submitted, {len(run.fetch.pending)} waiting at the ADS"

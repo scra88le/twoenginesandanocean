@@ -370,3 +370,53 @@ def test_what_a_rejection_taught_is_stored_and_used_by_the_next_run(tmp_path):
     spans = [r["date"][0].split("/") for r in ads.submitted]
     assert spans[0][0] != spans[0][1]
     assert len(spans) > 1 and all(first == last for first, last in spans[1:])
+
+
+# ---- waiting for the ADS, a bounded time --------------------------------------------------
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def now(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+def test_with_a_wait_the_requests_go_one_after_another_inside_one_run(tmp_path):
+    store = make_published(tmp_path)  # three dates; saved days are chunked, one request at a time
+    ads = Ads(tmp_path / "ads", polls_until_done=2, max_queued=1, outcome="successful")
+    ads.scale = scale_for(100.0)
+    clock = Clock()
+    result, _, _ = run(
+        store, tmp_path, ads, wait_s=600.0, poll_s=30.0, sleep=clock.sleep, now=clock.now,
+        chunk_days=1,
+    )  # fmt: skip
+    assert len(ads.submitted) == 3  # one day each, one at a time
+    assert sorted(result.patched) == DATES  # collected and patched in the same run
+    assert result.fetch.failed == {} and clock.t > 0
+    assert set(f"state/bio/{d}.npz" for d in DATES) <= set(store.list("state/bio/"))
+
+
+def test_the_wait_is_bounded_and_what_is_still_queued_is_left_for_the_next_run(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads", polls_until_done=10_000, max_queued=1)  # never finishes
+    clock = Clock()
+    result, _, _ = run(
+        store, tmp_path, ads, wait_s=300.0, poll_s=30.0, sleep=clock.sleep, now=clock.now
+    )
+    assert 300.0 <= clock.t <= 330.0 and result.patched == []
+    pending = json.loads((tmp_path / "bucket" / "state" / "bio" / "pending.json").read_text())
+    assert len(pending) == 1  # its ID is kept for the next run
+    assert len(ads.submitted) == 1
+
+
+def test_no_wait_by_default(tmp_path):
+    store = make_published(tmp_path)
+    ads = Ads(tmp_path / "ads", polls_until_done=3, max_queued=1)
+    clock = Clock()
+    run(store, tmp_path, ads, sleep=clock.sleep, now=clock.now)
+    assert clock.t == 0.0

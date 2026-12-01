@@ -31,6 +31,7 @@ class Job:
         self.request_id, self.request = request_id, request
         self.polls, self.outcome, self.reason = polls_until_done, outcome, reason
         self.seen = 0
+        self.done = False  # the result has been downloaded: it no longer counts as queued
 
     @property
     def status(self):
@@ -43,9 +44,15 @@ class Job:
 class FakeQueue:
     """An ADS with a queue: a request is `accepted` for `polls_until_done` polls, then done."""
 
-    def __init__(self, tmp_path, polls_until_done=1, outcome="successful", max_days=None):
+    def __init__(
+        self, tmp_path, polls_until_done=1, outcome="successful", max_days=None, max_queued=None
+    ):
         self.tmp, self.polls, self.outcome = tmp_path, polls_until_done, outcome
         self.max_days = max_days  # a request for more days is rejected, as a cost limit would
+        # The real ADS rejects a request while another of the account's is still queued
+        # (docs/DECISIONS.md, 2026-12-01): "Maximum number queued requests for this dataset has
+        # been reached". `None` leaves the fake lax, for tests that are not about the limit.
+        self.max_queued = max_queued
         self.jobs: dict[str, Job] = {}
         self.submitted: list[dict] = []
         self.submit_error: Exception | None = None
@@ -63,6 +70,13 @@ class FakeQueue:
         outcome, reason = self.outcome, "request too large (fake)"
         if self.max_days is not None and len(request_days(request)) > self.max_days:
             outcome, reason = "rejected", f"request too large: more than {self.max_days} days"
+        waiting = [j for j in self.jobs.values() if j.outcome == "successful" and not j.done]
+        if self.max_queued is not None and len(waiting) >= self.max_queued:
+            outcome = "rejected"
+            reason = (
+                "The job has been rejected Maximum number queued requests for this dataset has "
+                "been reached. Please configure your scripts to request data sequentially"
+            )
         job = Job(f"job-{len(self.jobs) + 1}", request, self.polls, outcome, reason)
         self.jobs[job.request_id] = job
         self.submitted.append(request)
@@ -84,6 +98,7 @@ class FakeQueue:
             json = property(lambda self: {"metadata": {"log": [["2026-12-01T09:00", "queue: x"]]}})
 
             def download(self, target):
+                job.done = True
                 if queue.download_error:
                     raise queue.download_error
                 if queue.bad_file:
@@ -133,6 +148,11 @@ def test_cams_starts_in_march_2024():
 
 
 # ---- one pass ----------------------------------------------------------------------------
+
+
+def test_the_ads_takes_one_queued_request_at_a_time():
+    # two at once were both rejected on 2026-12-01 ("request data sequentially")
+    assert bio.MAX_QUEUED == 1
 
 
 def test_a_first_pass_submits_at_most_two_requests_newest_first_and_does_not_wait(tmp_path):
@@ -378,3 +398,38 @@ def test_a_corrupt_history_is_ignored(tmp_path):
     (state / "history.json").write_text("{not json")
     bio.advance(ads, days(date(2026, 11, 1), 3), state)
     assert len(ads.submitted) == 1
+
+
+# ---- the queue limit: one request at a time, not a reason to halve ------------------------
+
+
+def test_the_default_asks_for_one_request_at_a_time_and_the_strict_fake_accepts_it(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=3, max_queued=1)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 10, 1), 30)
+    for _ in range(3):
+        result = bio.advance(ads, wanted, state)
+    assert len(ads.submitted) == 1 and result.failed == {}
+
+
+def test_two_at_once_are_both_rejected_by_the_strict_fake(tmp_path):
+    # the production failure, reproduced: this is why the limit is one
+    ads = FakeQueue(tmp_path, polls_until_done=2, max_queued=1)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 10, 1), 30)
+    bio.advance(ads, wanted, state, max_queued=2, chunk_days=10)
+    assert [j.outcome for j in ads.jobs.values()] == ["successful", "rejected"]
+
+
+def test_a_queue_limit_rejection_does_not_halve_the_request_or_count_against_the_day(tmp_path):
+    ads = FakeQueue(tmp_path, polls_until_done=0, max_queued=1)
+    state = tmp_path / "state"
+    wanted = days(date(2026, 11, 1), 10)
+    ads.jobs["other"] = Job("other", {}, 99, "successful")  # someone else's job is queued
+    bio.advance(ads, wanted, state, max_queued=1, chunk_days=10)
+    result = bio.advance(ads, wanted, state, max_queued=1, chunk_days=10)  # sees the rejection
+    path = state / "history.json"
+    history = json.loads(path.read_text()) if path.exists() else {}
+    assert "chunk_days" not in history and not history.get("rejected")
+    assert result.failed == {}  # transient: not an error of the run
+    assert len(request_days(ads.submitted[-1])) == 10  # asked again at full size
